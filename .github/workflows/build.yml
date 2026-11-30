@@ -814,7 +814,8 @@ jobs:
           cd "$WORKDIR"
           git clone -q --depth=1 "$ANYKERNEL_REPO" anykernel
           git clone -q --depth=1 -b arm64-tools "$ANYKERNEL_REPO" anykernel-arm64
-          cp -rf anykernel-arm64/tools/* anykernel/tools/
+          rm -rf anykernel-arm64/.git
+          cp -rf anykernel-arm64/* anykernel/tools/
           rm -rf anykernel-arm64
 
           rm -rf anykernel/.git anykernel/.github anykernel/modules anykernel/patch anykernel/ramdisk anykernel/README.md
