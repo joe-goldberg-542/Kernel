@@ -44,14 +44,19 @@ on:
 
       KSU_HOOK:
         description: "FinaSU syscall hook backend"
-        default: "tracepoint"
+        default: "susfs_inline"
         type: choice
         options:
-          - "tracepoint"
           - "susfs_inline"
+          - "tracepoint"
 
       NM:
         description: "Enable NoMount support"
+        type: boolean
+        default: true
+
+      BBG:
+        description: "Enable Baseband Guard (BBG) LSM"
         type: boolean
         default: true
 
@@ -120,29 +125,28 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
             libdw-dev gh bc bison flex libssl-dev libelf-dev \
-            cmake zlib1g-dev cpio zip python3
+            cmake zlib1g-dev cpio zip python3 gawk wget
 
-      - name: Compile Kernel
+      - name: Initialize Environment & Changelogs
         env:
           GH_TOKEN: ${{ github.token }}
           KSU: ${{ matrix.KSU }}
           KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
           KSU_HOOK: ${{ inputs.KSU_HOOK }}
-          TODO: ${{ inputs.TODO }}
-          TEST: ${{ inputs.TEST }}
-          LTO: ${{ inputs.LTO }}
           NM: ${{ inputs.NM }}
+          BBG: ${{ inputs.BBG }}
           RUN_NUM: -r${{ github.run_number }}
         shell: bash
         run: |
           set -eo pipefail
-          export GIT_CLONE_PROTECTION_ACTIVE=false
-
           WORKDIR="$(pwd)"
           RELEASE_DIR="$WORKDIR/artifacts"
           OUTDIR="$WORKDIR/out"
           KSRC="$WORKDIR/ksrc"
+          BUILD_LOGS="$RELEASE_DIR/build.log"
           mkdir -p "$RELEASE_DIR"
+
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
 
           KERNEL_NAME="sky"
           TIMEZONE="Asia/Kolkata"
@@ -159,62 +163,16 @@ jobs:
 
           FINASU_REPO="https://github.com/LyraVoid/FinaSU.git"
           NOMOUNT_REPO="https://github.com/maxsteeel/nomount.git"
-
-          KSU_HOOK="${KSU_HOOK:-tracepoint}"
-          KSU_EXPECTED_SIZE2="${KSU_EXPECTED_SIZE2:-0x02cc}"
-          KSU_EXPECTED_HASH2="${KSU_EXPECTED_HASH2:-2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458}"
+          BBG_REPO="https://github.com/vc-teahouse/Baseband-guard.git"
 
           sudo timedatectl set-timezone "$TIMEZONE" 2>/dev/null || export TZ="$TIMEZONE"
           RELEASE="$(date +v%y.%m.%d)${RUN_NUM}"
 
-          BUILD_LOGS="$RELEASE_DIR/build.log"
-          exec > >(tee -a "$BUILD_LOGS") 2>&1
-
-          trap 'echo "SCRIPT EXIT at $(date)" >> "$BUILD_LOGS"' EXIT
-          trap 'echo "[-] ERROR at line $LINENO: [[$BASH_COMMAND]]" >> "$BUILD_LOGS"' ERR
-
-          log()     { echo -e "[*] $*"; }
-          success() { echo -e "[+] $*"; }
-          warning() { echo -e "[!] $*"; }
-          error()   { echo -e "[-] $*"; }
-
-          simplify_gh_url() {
-            echo "$1" | sed "s|https://github.com/||g; s|.git$||g"
-          }
-
-          susfs_included() {
-            [ "$KSU_SUSFS" = "true" ]
-          }
-
-          retry() {
-            local max_attempts=5 delay=2 attempt=1
-            while [ $attempt -le $max_attempts ]; do
-              if "$@"; then return 0; fi
-              error "Command failed (attempt $attempt/$max_attempts): $*"
-              log "Retrying in ${delay}s..."
-              sleep $delay
-              delay=$((delay + 1))
-              attempt=$((attempt + 1))
-            done
-            error "Command failed after $max_attempts attempts: $*" >&2
-            return 1
-          }
-
-          curl() { retry command curl "$@"; }
-          git() {
-            local cmd="$1"; shift
-            case "$cmd" in
-              clone|fetch|pull|push|ls-remote|submodule) retry command git "$cmd" "$@" ;;
-              *) command git "$cmd" "$@" ;;
-            esac
-          }
-
           resolve_git_branch() {
             local repo="$1" preferred="$2" fallback="$3"
-            if command git ls-remote --exit-code --heads "$repo" "$preferred" >/dev/null 2>&1; then
+            if git ls-remote --exit-code --heads "$repo" "$preferred" >/dev/null 2>&1; then
               echo "$preferred"
             else
-              warning "Branch '$preferred' not found in $repo, falling back to '$fallback'" >&2
               echo "$fallback"
             fi
           }
@@ -223,8 +181,156 @@ jobs:
             local repo="$1" branch="$2" count="${3:-5}" output="$4"
             gh api "repos/${repo}/commits?sha=${branch}&per_page=${count}" \
               --jq '.[] | "- [" + .sha[0:7] + "](" + .html_url + ") " + (.commit.message | split("\n")[0])' \
-              > "$output" || warning "Failed to generate changelog for ${repo}@${branch}"
+              > "$output" || echo "[!] Failed to generate changelog for ${repo}@${branch}"
           }
+
+          FINASU_BRANCH="$(resolve_git_branch "$FINASU_REPO" "dev" "master")"
+          SUSFS_BRANCH="$(resolve_git_branch "$SUSFS_URL" "gki-android15-6.6-dev" "gki-android15-6.6")"
+          NOMOUNT_BRANCH="$(resolve_git_branch "$NOMOUNT_REPO" "dev" "master")"
+          BBG_BRANCH="$(resolve_git_branch "$BBG_REPO" "main" "master")"
+
+          case "$KSU" in
+            "KSU")   VARIANT="FinaSU" ;;
+            "vnlto") VARIANT="Vanilla+NoLTO" ;;
+            *)       VARIANT="Vanilla" ;;
+          esac
+
+          if [ "$KSU" = "KSU" ] && [ "$KSU_SUSFS" = "true" ]; then
+            VARIANT+="+SuSFS"
+            if [ "${KSU_HOOK:-susfs_inline}" = "susfs_inline" ]; then
+              VARIANT+="+Inline"
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            VARIANT+="+NoMount"
+          fi
+
+          if [ "$BBG" = "true" ]; then
+            VARIANT+="+BBG"
+          fi
+
+          KERNEL_SOURCE_REPO=$(echo "$KERNEL_REPO" | sed "s|https://github.com/||g; s|.git$||g")
+
+          {
+            echo "WORKDIR=$WORKDIR"
+            echo "RELEASE_DIR=$RELEASE_DIR"
+            echo "OUTDIR=$OUTDIR"
+            echo "KSRC=$KSRC"
+            echo "BUILD_LOGS=$BUILD_LOGS"
+            echo "KERNEL_NAME=$KERNEL_NAME"
+            echo "KERNEL_REPO=$KERNEL_REPO"
+            echo "KERNEL_BRANCH=$KERNEL_BRANCH"
+            echo "KERNEL_DEFCONFIG=$KERNEL_DEFCONFIG"
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
+            echo "ANDROID_RELEASE=$ANDROID_RELEASE"
+            echo "KERNEL_SOURCE_REPO=$KERNEL_SOURCE_REPO"
+            echo "KERNEL_SOURCE_BRANCH=$KERNEL_BRANCH"
+            echo "ANYKERNEL_REPO=$ANYKERNEL_REPO"
+            echo "SUSFS_URL=$SUSFS_URL"
+            echo "SUSFS_DIR=$SUSFS_DIR"
+            echo "SUSFS_PATCHES=$SUSFS_PATCHES"
+            echo "FINASU_REPO=$FINASU_REPO"
+            echo "NOMOUNT_REPO=$NOMOUNT_REPO"
+            echo "BBG_REPO=$BBG_REPO"
+            echo "FINASU_BRANCH=$FINASU_BRANCH"
+            echo "SUSFS_BRANCH=$SUSFS_BRANCH"
+            echo "NOMOUNT_BRANCH=$NOMOUNT_BRANCH"
+            echo "BBG_BRANCH=$BBG_BRANCH"
+            echo "RELEASE=$RELEASE"
+            echo "RELEASE_NAME=$KERNEL_NAME $RELEASE"
+            echo "VARIANT=$VARIANT"
+          } >> "$GITHUB_ENV"
+
+          echo "[*] Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH | BBG: $BBG_BRANCH"
+          echo "[*] Generating repository changelogs..."
+          git clone --depth=5 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
+          (
+            cd "$SUSFS_DIR"
+            git log --pretty=format:"- [%h](https://${SUSFS_URL#https://}/commit/%H) %s" -5 \
+              > "$RELEASE_DIR/susfs_changelog.txt"
+          )
+          generate_gh_changelog "$KERNEL_SOURCE_REPO" "$KERNEL_BRANCH" 10 "$RELEASE_DIR/kernel_changelog.txt"
+          generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 5 "$RELEASE_DIR/nomount_changelog.txt"
+          generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 5 "$RELEASE_DIR/ksu_changelog.txt"
+          generate_gh_changelog "vc-teahouse/Baseband-guard" "$BBG_BRANCH" 5 "$RELEASE_DIR/bbg_changelog.txt"
+
+      - name: Clone Kernel Source
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+          echo "[*] Cloning kernel source from $KERNEL_SOURCE_REPO ($KERNEL_BRANCH)..."
+          git clone -q --depth=1 "$KERNEL_REPO" -b "$KERNEL_BRANCH" "$KSRC"
+          LINUX_VERSION=$(make -C "$KSRC" kernelversion)
+          echo "LINUX_VERSION=$LINUX_VERSION" >> "$GITHUB_ENV"
+          echo "[+] Kernel version: $LINUX_VERSION"
+
+      - name: Setup Neutron Clang & Pahole
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+
+          echo "[*] Downloading Neutron Clang..."
+          CLANG_BIN="$WORKDIR/neutron-clang/bin"
+          mkdir -p "$WORKDIR/neutron-clang"
+          cd "$WORKDIR/neutron-clang"
+          bash <(curl -sL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
+          bash <(curl -sL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") --patch=glibc
+          cd "$WORKDIR"
+
+          if [ ! -d "$CLANG_BIN" ]; then
+            echo "[-] Clang not found in ${CLANG_BIN}."
+            exit 1
+          fi
+
+          export PATH="${CLANG_BIN}:$PATH"
+          COMPILER_STRING=$(clang -v 2>&1 | head -n 1 | sed 's/(https..*//; s/ version//')
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          echo "COMPILER_STRING=$COMPILER_STRING" >> "$GITHUB_ENV"
+          echo "[+] Compiler: $COMPILER_STRING"
+
+          echo "[*] Building and installing pahole..."
+          PAHOLE_DIR="$HOME/.local/src/pahole"
+          INSTALL_PREFIX="$HOME/.local"
+          BIN_DIR="$INSTALL_PREFIX/bin"
+          LIB_DIR="$INSTALL_PREFIX/lib"
+          mkdir -p "$BIN_DIR"
+
+          sudo apt-get remove -y --purge dwarves pahole 2>/dev/null || true
+          rm -rf "$PAHOLE_DIR"
+          git clone -q --depth=1 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves.git "$PAHOLE_DIR"
+
+          mkdir -p "$PAHOLE_DIR/build"
+          cd "$PAHOLE_DIR/build"
+          cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX" \
+            -DCMAKE_INSTALL_RPATH="$LIB_DIR" \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+            -D__LIB=lib ..
+          make -j"$(nproc)"
+          make install
+          cd "$WORKDIR"
+
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          export PATH="$BIN_DIR:$PATH"
+          export LD_LIBRARY_PATH="$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          echo "[+] pahole $(pahole --version | head -1) installed"
+
+      - name: Integrate FinaSU, SuSFS, NoMount & Baseband Guard
+        env:
+          KSU: ${{ matrix.KSU }}
+          KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
+          NM: ${{ inputs.NM }}
+          BBG: ${{ inputs.BBG }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+          cd "$KSRC"
 
           insert_kconfig_source() {
             local kconfig_file="$1" source_line="$2"
@@ -255,63 +361,20 @@ jobs:
           PYEOF
           }
 
-          build_and_install_pahole() {
-            local pahole_dir="$HOME/.local/src/pahole"
-            local install_prefix="$HOME/.local"
-            local bin_dir="$install_prefix/bin"
-            local lib_dir="$install_prefix/lib"
-            local start_dir="$(pwd)"
-
-            export PATH="$bin_dir:$PATH"
-            export LD_LIBRARY_PATH="$lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-            mkdir -p "$bin_dir"
-
-            sudo apt-get remove -y --purge dwarves pahole 2>/dev/null || true
-            hash -r
-
-            rm -rf "$pahole_dir"
-            git clone --depth=1 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves.git "$pahole_dir"
-
-            mkdir -p "$pahole_dir/build"
-            cd "$pahole_dir/build"
-            cmake \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_INSTALL_PREFIX="$install_prefix" \
-              -DCMAKE_INSTALL_RPATH="$lib_dir" \
-              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-              -D__LIB=lib ..
-            make -j"$(nproc)"
-            make install
-            cd "$start_dir"
-            hash -r
-
-            if ! command -v pahole >/dev/null 2>&1; then
-              error "pahole not found in PATH after install"
-              return 1
-            fi
-            success "pahole $(pahole --version | head -1) installed"
-          }
-
-          integrate_finasu_manual() {
-            local driver_dir="drivers"
-            local symlink_target="../FinaSU/kernel"
+          if [ "$KSU" = "KSU" ]; then
+            driver_dir="drivers"
+            symlink_target="../FinaSU/kernel"
             if [ -d "common/drivers" ]; then
               driver_dir="common/drivers"
               symlink_target="../../FinaSU/kernel"
             fi
 
-            log "Cleaning previous KernelSU/FinaSU integrations..."
             rm -rf KernelSU FinaSU "$driver_dir/kernelsu"
             sed -i '/kernelsu/d' "$driver_dir/Makefile" 2>/dev/null || true
             sed -i '/kernelsu/d' "$driver_dir/Kconfig" 2>/dev/null || true
 
-            log "Cloning FinaSU ($FINASU_BRANCH)..."
+            echo "[*] Cloning FinaSU ($FINASU_BRANCH)..."
             git clone -q -b "$FINASU_BRANCH" "$FINASU_REPO" ./FinaSU
-
-            if [ ! -d "./FinaSU/kernel" ]; then
-              error "FinaSU/kernel directory not found!"
-              return 1
-            fi
 
             ln -sfn "$symlink_target" "$driver_dir/kernelsu"
             if ! grep -q 'kernelsu/' "$driver_dir/Makefile"; then
@@ -319,69 +382,54 @@ jobs:
             fi
             insert_kconfig_source "$driver_dir/Kconfig" 'source "drivers/kernelsu/Kconfig"'
 
-            local finasu_ver
-            finasu_ver=$(command git -C ./FinaSU describe --tags --always 2>/dev/null || command git -C ./FinaSU rev-parse --short HEAD)
-            success "FinaSU integrated (${finasu_ver} @ ${FINASU_BRANCH})"
-          }
+            FINASU_VER=$(git -C ./FinaSU describe --tags --always 2>/dev/null || git -C ./FinaSU rev-parse --short HEAD)
+            echo "FINASU_VER=$FINASU_VER" >> "$GITHUB_ENV"
+            echo "[+] FinaSU integrated (${FINASU_VER} @ ${FINASU_BRANCH})"
 
-          apply_susfs_manual() {
-            local kroot="."
+            if [ "$KSU_SUSFS" = "true" ]; then
+              kroot="."
+              [ -d "common/fs" ] && kroot="common"
+
+              patch_file=$(find "$SUSFS_PATCHES" -maxdepth 1 -type f -name "50_add_susfs_in_*.patch" | head -n 1)
+              if [ -z "$patch_file" ] || [ ! -f "$patch_file" ]; then
+                echo "[-] SUSFS patch not found in $SUSFS_PATCHES"
+                exit 1
+              fi
+
+              patch_name=$(basename "$patch_file")
+              cp -rf "$SUSFS_PATCHES/fs/"* "$kroot/fs/"
+              cp -rf "$SUSFS_PATCHES/include/linux/"* "$kroot/include/linux/"
+
+              echo "[*] Applying SUSFS patch ($patch_name)..."
+              cp -f "$patch_file" "$kroot/$patch_name"
+              (
+                cd "$kroot"
+                patch -p1 --forward --fuzz=3 < "$patch_name"
+              )
+              rm -f "$kroot/$patch_name"
+
+              if ! grep -q 'CFLAGS_susfs.o' "$kroot/fs/Makefile"; then
+                printf '\nCFLAGS_susfs.o += -Wno-unused-function\n' >> "$kroot/fs/Makefile"
+              fi
+
+              rm -f "$kroot/android/abi_gki_protected_exports_aarch64" \
+                    "$kroot/android/abi_gki_protected_exports_x86_64"
+
+              SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "$kroot/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')
+              echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
+              echo "[+] SUSFS integrated (version: ${SUSFS_VERSION:-unknown})"
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            kroot="."
             [ -d "common/fs" ] && kroot="common"
 
-            local patch_file
-            patch_file=$(find "$SUSFS_PATCHES" -maxdepth 1 -type f -name "50_add_susfs_in_*.patch" | head -n 1)
-            if [ -z "$patch_file" ] || [ ! -f "$patch_file" ]; then
-              error "SUSFS patch not found in $SUSFS_PATCHES"
-              return 1
-            fi
-
-            local patch_name
-            patch_name=$(basename "$patch_file")
-
-            log "Copying SUSFS files into $kroot..."
-            cp -rf "$SUSFS_PATCHES/fs/"* "$kroot/fs/"
-            cp -rf "$SUSFS_PATCHES/include/linux/"* "$kroot/include/linux/"
-
-            log "Applying SUSFS patch ($patch_name)..."
-            cp -f "$patch_file" "$kroot/$patch_name"
-            (
-              cd "$kroot" || exit 1
-              patch -p1 --forward --fuzz=3 < "$patch_name"
-            )
-            rm -f "$kroot/$patch_name"
-
-            if ! grep -q 'CFLAGS_susfs.o' "$kroot/fs/Makefile"; then
-              printf '\nCFLAGS_susfs.o += -Wno-unused-function\n' >> "$kroot/fs/Makefile"
-            fi
-
-            rm -f "$kroot/android/abi_gki_protected_exports_aarch64" \
-                  "$kroot/android/abi_gki_protected_exports_x86_64"
-
-            if [ ! -f "$kroot/include/linux/susfs.h" ]; then
-              error "include/linux/susfs.h missing after SUSFS copy!"
-              return 1
-            fi
-
-            SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "$kroot/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')
-            echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
-            success "SUSFS integrated (version: ${SUSFS_VERSION:-unknown})"
-          }
-
-          integrate_nomount_manual() {
-            local kroot="."
-            [ -d "common/fs" ] && kroot="common"
-
-            log "Cleaning previous NoMount integration..."
             rm -rf "$WORKDIR/nomount" "$kroot/fs/nomount"
             sed -i '/CONFIG_NOMOUNT/d' "$kroot/fs/Makefile" 2>/dev/null || true
 
-            log "Cloning NoMount ($NOMOUNT_BRANCH)..."
+            echo "[*] Cloning NoMount ($NOMOUNT_BRANCH)..."
             git clone -q --depth=1 -b "$NOMOUNT_BRANCH" "$NOMOUNT_REPO" "$WORKDIR/nomount"
-
-            if [ ! -d "$WORKDIR/nomount/kernel/src" ]; then
-              error "NoMount kernel/src directory not found!"
-              return 1
-            fi
 
             mkdir -p "$kroot/fs/nomount"
             cp -rf "$WORKDIR/nomount/kernel/src/"* "$kroot/fs/nomount/"
@@ -390,143 +438,51 @@ jobs:
             if ! grep -q 'CONFIG_NOMOUNT' "$kroot/fs/Makefile"; then
               printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$kroot/fs/Makefile"
             fi
-            success "NoMount integrated ($NOMOUNT_BRANCH)"
-          }
+            echo "[+] NoMount integrated ($NOMOUNT_BRANCH)"
+          fi
 
-          FINASU_BRANCH="$(resolve_git_branch "$FINASU_REPO" "dev" "master")"
-          SUSFS_BRANCH="$(resolve_git_branch "$SUSFS_URL" "gki-android15-6.6-dev" "gki-android15-6.6")"
-          NOMOUNT_BRANCH="$(resolve_git_branch "$NOMOUNT_REPO" "dev" "master")"
+          if [ "$BBG" = "true" ]; then
+            kroot="."
+            [ -d "common/security" ] && kroot="common"
+            echo "[*] Integrating Baseband Guard (BBG)..."
+            (
+              cd "$kroot"
+              wget -qO- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
+              sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
+            )
+            echo "[+] Baseband Guard integrated"
+          fi
 
-          log "Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH"
-
-          {
-            echo "KERNEL_VERSION=$KERNEL_VERSION"
-            echo "ANDROID_RELEASE=$ANDROID_RELEASE"
-            echo "KERNEL_SOURCE_REPO=$(simplify_gh_url "$KERNEL_REPO")"
-            echo "KERNEL_SOURCE_BRANCH=$KERNEL_BRANCH"
-            echo "FINASU_BRANCH=$FINASU_BRANCH"
-            echo "SUSFS_BRANCH=$SUSFS_BRANCH"
-            echo "NOMOUNT_BRANCH=$NOMOUNT_BRANCH"
-            echo "KERNEL_NAME=$KERNEL_NAME"
-            echo "RELEASE_NAME=$KERNEL_NAME $RELEASE"
-            echo "RELEASE=$RELEASE"
-          } >> "$GITHUB_ENV"
-
-          log "Cloning kernel source from $(simplify_gh_url "$KERNEL_REPO") ($KERNEL_BRANCH)"
-          git clone -q --depth=1 "$KERNEL_REPO" -b "$KERNEL_BRANCH" "$KSRC"
-
+      - name: Generate & Verify Defconfig
+        env:
+          KSU: ${{ matrix.KSU }}
+          KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
+          KSU_HOOK: ${{ inputs.KSU_HOOK }}
+          LTO: ${{ inputs.LTO }}
+          NM: ${{ inputs.NM }}
+          BBG: ${{ inputs.BBG }}
+          TEST: ${{ inputs.TEST }}
+          TODO: ${{ inputs.TODO }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
           cd "$KSRC"
-          LINUX_VERSION=$(make kernelversion)
-          echo "LINUX_VERSION=$LINUX_VERSION" >> "$GITHUB_ENV"
-          cd "$WORKDIR"
-
-          case "$KSU" in
-            "KSU")   VARIANT="FinaSU" ;;
-            "vnlto") VARIANT="Vanilla+NoLTO" ;;
-            *)       VARIANT="Vanilla" ;;
-          esac
-
-          if [ "$KSU" = "KSU" ] && susfs_included; then
-            VARIANT+="+SuSFS"
-            if [ "$KSU_HOOK" = "susfs_inline" ]; then
-              VARIANT+="+Inline"
-            fi
-          fi
-
-          if [ "$NM" = "true" ]; then
-            VARIANT+="+NoMount"
-          fi
-          echo "VARIANT=$VARIANT" >> "$GITHUB_ENV"
-
-          log "Generating repository changelogs..."
-          git clone --depth=5 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
-          (
-            cd "$SUSFS_DIR"
-            git log --pretty=format:"- [%h](https://${SUSFS_URL#https://}/commit/%H) %s" -5 \
-              > "$RELEASE_DIR/susfs_changelog.txt"
-          )
-          generate_gh_changelog "$(simplify_gh_url "$KERNEL_REPO")" "$KERNEL_BRANCH" 10 "$RELEASE_DIR/kernel_changelog.txt"
-          generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 5 "$RELEASE_DIR/nomount_changelog.txt"
-          generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 5 "$RELEASE_DIR/ksu_changelog.txt"
-
-          echo "::group::[*] Downloading Neutron Clang"
-          CLANG_BIN="$WORKDIR/neutron-clang/bin"
-          mkdir -p "$WORKDIR/neutron-clang"
-          cd "$WORKDIR/neutron-clang"
-          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
-          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") --patch=glibc
-          cd "$WORKDIR"
-
-          if [ ! -d "$CLANG_BIN" ]; then
-            error "Clang not found in ${CLANG_BIN}."
-            exit 1
-          fi
-          export PATH="${CLANG_BIN}:$PATH"
-          COMPILER_STRING=$(clang -v 2>&1 | head -n 1 | sed 's/(https..*//; s/ version//')
-          echo "COMPILER_STRING=$COMPILER_STRING" >> "$GITHUB_ENV"
-          echo "::endgroup::"
-
-          cd "$KSRC"
-
-          echo "::group::[+] Building pahole"
-          build_and_install_pahole
-          echo "::endgroup::"
-
-          echo "::group::[+] Applying integrations"
-          if [ "$KSU" = "KSU" ]; then
-            integrate_finasu_manual
-            if susfs_included; then
-              apply_susfs_manual
-            fi
-          fi
-
-          if [ "$NM" = "true" ]; then
-            integrate_nomount_manual
-          fi
-          echo "::endgroup::"
-
-          set +eo pipefail
 
           if [ "$KSU" = "vnlto" ]; then
             LTO="none"
           fi
 
-          export KCFLAGS="-w"
           MAKE_ARGS=(
             LLVM=1
             LLVM_IAS=1
             ARCH=arm64
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
-            HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
-            EXTRA_CFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
             -j"$(nproc --all)"
             O="$OUTDIR"
           )
 
-          KSU_MAKE_ARGS=()
-          if [ "$KSU" = "KSU" ]; then
-            KSU_MAKE_ARGS+=(
-              KSU_REQUIRE_PREINIT=1
-              KSU_EXPECTED_SIZE2="$KSU_EXPECTED_SIZE2"
-              KSU_EXPECTED_HASH2="$KSU_EXPECTED_HASH2"
-              KSU_SECOND_SIGNATURE_RELEASE=1
-            )
-          fi
-
-          if [ "${LTO:-full}" = "thin" ]; then
-            log "Configuring ThinLTO linker shim"
-            LINKER_SHIM="$WORKDIR/clang-lto-linker"
-            cat > "$LINKER_SHIM" << 'SHIM'
-          #!/usr/bin/env bash
-          JOBCOUNT=$(( $(nproc --all) / 2 ))
-          exec ld.lld "$@" --thinlto-jobs=$JOBCOUNT
-          SHIM
-            chmod +x "$LINKER_SHIM"
-            MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
-          fi
-
-          echo "::group::[*] Generating & verifying .config"
           if [ -f "arch/arm64/configs/vendor/parrot_perf.config" ]; then
             sed -i '/CONFIG_LOCALVERSION/d' arch/arm64/configs/vendor/parrot_perf.config
             make "${MAKE_ARGS[@]}" "$KERNEL_DEFCONFIG" vendor/parrot_perf.config
@@ -557,7 +513,7 @@ jobs:
               -e OVERLAY_FS \
               -d KSU_MANUAL_HOOK
 
-            if susfs_included; then
+            if [ "$KSU_SUSFS" = "true" ]; then
               ./scripts/config --file "$OUTDIR/.config" \
                 -e KSU_SUSFS \
                 -e THREAD_INFO_IN_TASK \
@@ -574,7 +530,7 @@ jobs:
                 -e KSU_SUSFS_PRIORITY_UID_FILTER \
                 -e KSU_SUSFS_SUS_PROC_FD_LINK
 
-              if [ "$KSU_HOOK" = "susfs_inline" ]; then
+              if [ "${KSU_HOOK:-susfs_inline}" = "susfs_inline" ]; then
                 ./scripts/config --file "$OUTDIR/.config" \
                   -d KSU_HOOK_TRACEPOINT \
                   -e KSU_HOOK_SUSFS_INLINE
@@ -592,6 +548,11 @@ jobs:
 
           if [ "$NM" = "true" ]; then
             ./scripts/config --file "$OUTDIR/.config" -e NOMOUNT
+          fi
+
+          if [ "$BBG" = "true" ]; then
+            ./scripts/config --file "$OUTDIR/.config" -e BBG
+            sed -i '/^CONFIG_LSM=/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ }' "$OUTDIR/.config"
           fi
 
           LATEST_COMMIT_HASH=$(git rev-parse --short=12 HEAD)
@@ -615,52 +576,68 @@ jobs:
           esac
 
           make "${MAKE_ARGS[@]}" olddefconfig > /dev/null
-          echo "::endgroup::"
 
           for opt in CONFIG_TCP_CONG_BBR CONFIG_NET_SCH_FQ; do
             if ! grep -q "^${opt}=y$" "$OUTDIR/.config"; then
-              error "Required tuning option missing in .config: ${opt}=y"
+              echo "[-] Required tuning option missing in .config: ${opt}=y"
               exit 1
             fi
           done
 
           if ! grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' "$OUTDIR/.config"; then
-            error 'CONFIG_DEFAULT_TCP_CONG="bbr" not set in .config!'
+            echo '[-] CONFIG_DEFAULT_TCP_CONG="bbr" not set in .config!'
             exit 1
           fi
 
           if [ "$KSU" = "KSU" ]; then
             for opt in CONFIG_KSU CONFIG_KPROBES CONFIG_KALLSYMS_ALL CONFIG_EXT4_FS CONFIG_HEADERS_INSTALL; do
               if ! grep -q "^${opt}=y$" "$OUTDIR/.config"; then
-                error "Required FinaSU option missing in .config: ${opt}=y"
+                echo "[-] Required FinaSU option missing in .config: ${opt}=y"
                 exit 1
               fi
             done
 
-            if susfs_included && ! grep -q "^CONFIG_KSU_SUSFS=y$" "$OUTDIR/.config"; then
-              error "CONFIG_KSU_SUSFS=y is not enabled in .config!"
+            if [ "$KSU_SUSFS" = "true" ] && ! grep -q "^CONFIG_KSU_SUSFS=y$" "$OUTDIR/.config"; then
+              echo "[-] CONFIG_KSU_SUSFS=y is not enabled in .config!"
               exit 1
             fi
           fi
 
           if [ "$NM" = "true" ] && ! grep -q "^CONFIG_NOMOUNT=y$" "$OUTDIR/.config"; then
-            error "CONFIG_NOMOUNT=y not enabled in .config!"
+            echo "[-] CONFIG_NOMOUNT=y not enabled in .config!"
             exit 1
           fi
 
+          if [ "$BBG" = "true" ]; then
+            if ! grep -q "^CONFIG_BBG=y$" "$OUTDIR/.config"; then
+              echo "[-] CONFIG_BBG=y not enabled in .config!"
+              exit 1
+            fi
+            if ! grep -q '^CONFIG_LSM=.*baseband_guard' "$OUTDIR/.config"; then
+              echo "[-] baseband_guard missing from CONFIG_LSM in .config!"
+              exit 1
+            fi
+          fi
+
           if [ "$TEST" = "yes" ]; then
-            success "Pipeline test done"
             echo "test-${VARIANT}" > "$RELEASE_DIR/test-${VARIANT}.zip"
+            echo "[+] Pipeline test completed"
             exit 0
           fi
 
           if [ "$TODO" = "defconfig" ]; then
-            log "Saving defconfig"
             cp "$OUTDIR/.config" "$RELEASE_DIR/config-${VARIANT}.txt"
+            echo "[+] Saved defconfig to artifacts/config-${VARIANT}.txt"
             exit 0
           fi
 
-          echo "::group::[*] Swap & Memory Optimization"
+      - name: Optimize Swap & Memory
+        if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+
           for sf in /swapfile /mnt/swapfile; do
             if [ -f "$sf" ]; then
               sudo swapoff "$sf" 2>/dev/null || true
@@ -679,16 +656,147 @@ jobs:
           sudo sysctl -w vm.dirty_background_ratio=2
           sudo sysctl -w vm.drop_caches=3
           sudo sysctl -w vm.overcommit_memory=1
-          echo "::endgroup::"
+          echo "[+] 15GB Swap activated"
 
+      - name: Compile Kernel
+        if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
+        env:
+          KSU: ${{ matrix.KSU }}
+          LTO: ${{ inputs.LTO }}
+        shell: bash
+        run: |
           set -eo pipefail
-          echo "::group::[*] Building Kernel"
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+          cd "$KSRC"
+
+          BUILD_START=$(date +%s)
+
+          if [ "$KSU" = "vnlto" ]; then
+            LTO="none"
+          fi
+
+          export KCFLAGS="-w"
+          MAKE_ARGS=(
+            LLVM=1
+            LLVM_IAS=1
+            ARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            EXTRA_CFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            -j"$(nproc --all)"
+            O="$OUTDIR"
+          )
+
+          KSU_MAKE_ARGS=()
+          if [ "$KSU" = "KSU" ]; then
+            KSU_MAKE_ARGS+=(
+              KSU_REQUIRE_PREINIT=1
+              KSU_EXPECTED_SIZE2="0x02cc"
+              KSU_EXPECTED_HASH2="2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
+              KSU_SECOND_SIGNATURE_RELEASE=1
+            )
+          fi
+
+          if [ "${LTO:-full}" = "thin" ]; then
+            LINKER_SHIM="$WORKDIR/clang-lto-linker"
+            cat > "$LINKER_SHIM" << 'SHIM'
+          #!/usr/bin/env bash
+          JOBCOUNT=$(( $(nproc --all) / 2 ))
+          exec ld.lld "$@" --thinlto-jobs=$JOBCOUNT
+          SHIM
+            chmod +x "$LINKER_SHIM"
+            MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
+          fi
+
           make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}"
-          echo "::endgroup::"
+
+          BUILD_END=$(date +%s)
+          ELAPSED=$((BUILD_END - BUILD_START))
+          COMPILE_TIME="$((ELAPSED / 60))m $((ELAPSED % 60))s"
+          echo "COMPILE_TIME=$COMPILE_TIME" >> "$GITHUB_ENV"
+          echo "[+] Kernel compiled in $COMPILE_TIME"
+
+      - name: Verify Compiled Kernel Symbols
+        if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
+        env:
+          KSU: ${{ matrix.KSU }}
+          KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
+          NM: ${{ inputs.NM }}
+          BBG: ${{ inputs.BBG }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+
+          SYMMAP="$OUTDIR/System.map"
+          if [ ! -f "$SYMMAP" ]; then
+            if [ -f "$OUTDIR/vmlinux" ]; then
+              llvm-nm "$OUTDIR/vmlinux" > "$SYMMAP"
+            else
+              echo "[-] Neither System.map nor vmlinux found in $OUTDIR!"
+              exit 1
+            fi
+          fi
+
+          KSU_SYMS=0
+          SUSFS_SYMS=0
+          NM_SYMS=0
+          BBG_SYMS=0
+
+          if [ "$KSU" = "KSU" ]; then
+            KSU_SYMS=$(grep -cE ' [TtDdBbRr] ksu_' "$SYMMAP" || true)
+            if [ "$KSU_SYMS" -eq 0 ]; then
+              echo "[-] Binary verification failed: No FinaSU (ksu_*) symbols found in compiled kernel!"
+              exit 1
+            fi
+            echo "[+] Verified FinaSU in binary: $KSU_SYMS symbols found"
+
+            if [ "$KSU_SUSFS" = "true" ]; then
+              SUSFS_SYMS=$(grep -cE ' [TtDdBbRr] susfs_' "$SYMMAP" || true)
+              if [ "$SUSFS_SYMS" -eq 0 ]; then
+                echo "[-] Binary verification failed: No SuSFS (susfs_*) symbols found in compiled kernel!"
+                exit 1
+              fi
+              echo "[+] Verified SuSFS in binary: $SUSFS_SYMS symbols found"
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            NM_SYMS=$(grep -ci 'nomount' "$SYMMAP" || true)
+            if [ "$NM_SYMS" -eq 0 ]; then
+              echo "[-] Binary verification failed: No NoMount symbols found in compiled kernel!"
+              exit 1
+            fi
+            echo "[+] Verified NoMount in binary: $NM_SYMS symbols found"
+          fi
+
+          if [ "$BBG" = "true" ]; then
+            BBG_SYMS=$(grep -cE 'baseband_guard|bbg_' "$SYMMAP" || true)
+            if [ "$BBG_SYMS" -eq 0 ]; then
+              echo "[-] Binary verification failed: No Baseband Guard symbols found in compiled kernel!"
+              exit 1
+            fi
+            echo "[+] Verified Baseband Guard in binary: $BBG_SYMS symbols found"
+          fi
+
+          {
+            echo "KSU_SYMS=$KSU_SYMS"
+            echo "SUSFS_SYMS=$SUSFS_SYMS"
+            echo "NM_SYMS=$NM_SYMS"
+            echo "BBG_SYMS=$BBG_SYMS"
+          } >> "$GITHUB_ENV"
+
+      - name: Package AnyKernel3 Zip
+        if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
+        shell: bash
+        run: |
+          set -eo pipefail
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
 
           KERNEL_IMAGE="$OUTDIR/arch/arm64/boot/Image"
           if [ ! -f "$KERNEL_IMAGE" ]; then
-            error "$KERNEL_IMAGE not found!"
+            echo "[-] $KERNEL_IMAGE not found!"
             exit 1
           fi
 
@@ -737,16 +845,17 @@ jobs:
           cd "$WORKDIR"
 
           echo "BASE_NAME=${KERNEL_NAME}-${VARIANT}" >> "$GITHUB_ENV"
-          success "Packaged AnyKernel3 archive: $AK3_ZIP_NAME"
+          echo "[+] Packaged AnyKernel3 archive: $AK3_ZIP_NAME"
 
       - name: Package Boot Image
-        if: inputs.TODO != 'defconfig' && inputs.TEST == 'no'
+        if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
         env:
           BOOT_IMG_URL: "https://www.dropbox.com/scl/fi/zgie9z9goz3s5rgnmrzw1/pixelboot.img?rlkey=im9attz4iku3ogkt08l4bovjh&st=0abkpbzt&dl=1"
         shell: bash
         run: |
           set -eo pipefail
-          echo "::group::[*] Packaging Boot Image"
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+
           mkdir -p repack/extracted repack/output
 
           git clone -q --depth=1 \
@@ -764,7 +873,7 @@ jobs:
             exit 1
           fi
 
-          export IMAGE_PATH="$PWD/out/arch/arm64/boot/Image"
+          export IMAGE_PATH="$OUTDIR/arch/arm64/boot/Image"
           if [ ! -f "$IMAGE_PATH" ]; then
             echo "::error::Compiled kernel Image does not exist at $IMAGE_PATH"
             exit 1
@@ -822,8 +931,8 @@ jobs:
             --algorithm SHA256_RSA2048
 
           BOOT_IMG_NAME="${KERNEL_NAME}-${VARIANT}-${RELEASE}-${LINUX_VERSION}-boot.img"
-          cp repack/output/boot.img "artifacts/$BOOT_IMG_NAME"
-          echo "::endgroup::"
+          cp repack/output/boot.img "$RELEASE_DIR/$BOOT_IMG_NAME"
+          echo "[+] Packaged Boot Image: $BOOT_IMG_NAME"
 
       - name: Save Build Environment
         if: always()
@@ -844,6 +953,7 @@ jobs:
           FINASU_BRANCH=${{ env.FINASU_BRANCH }}
           SUSFS_BRANCH=${{ env.SUSFS_BRANCH }}
           NOMOUNT_BRANCH=${{ env.NOMOUNT_BRANCH }}
+          BBG_BRANCH=${{ env.BBG_BRANCH }}
           BUILD_VARIANT=${{ matrix.name }}
           EOF
 
@@ -852,6 +962,69 @@ jobs:
             find . -name "*.rej" -type f -exec sh -c \
               'cp "$1" "rejected-patches-${{ matrix.name }}/$(echo "$1" | sed "s|^\./||; s|/|_|g")"' _ {} \;
           fi
+
+      - name: Generate Live Dashboard Summary
+        if: always()
+        env:
+          KSU: ${{ matrix.KSU }}
+          KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
+          KSU_HOOK: ${{ inputs.KSU_HOOK }}
+          LTO: ${{ inputs.LTO }}
+          NM: ${{ inputs.NM }}
+          BBG: ${{ inputs.BBG }}
+        shell: bash
+        run: |
+          LTO_DISPLAY="${LTO:-full}"
+          [ "$KSU" = "vnlto" ] && LTO_DISPLAY="none"
+
+          {
+            echo "## 🚀 Kernel Build Dashboard: \`${VARIANT:-${{ matrix.name }}}\`"
+            echo ""
+            echo "### 📋 Build Overview"
+            echo "| Property | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Kernel Name & Tag** | \`${KERNEL_NAME:-sky} ${RELEASE:-N/A}\` |"
+            echo "| **Linux Version** | \`${LINUX_VERSION:-N/A}\` (Android ${ANDROID_RELEASE:-15}) |"
+            echo "| **Kernel Source** | [\`${KERNEL_SOURCE_REPO}\`](https://github.com/${KERNEL_SOURCE_REPO}/tree/${KERNEL_SOURCE_BRANCH}) (\`${KERNEL_SOURCE_BRANCH}\`) |"
+            echo "| **Compiler** | \`${COMPILER_STRING:-N/A}\` |"
+            echo "| **LTO Mode** | \`${LTO_DISPLAY}\` |"
+            echo "| **Compile Duration** | \`${COMPILE_TIME:-Skipped / Failed}\` |"
+            echo ""
+            echo "### 🛡️ Feature Integration & Binary Symbol Verification"
+            echo "| Feature | Status | Details / Version | Verified Symbols in \`vmlinux\` |"
+            echo "| :--- | :--- | :--- | :--- |"
+            if [ "$KSU" = "KSU" ]; then
+              echo "| **FinaSU** | ✅ Enabled | \`${FINASU_VER:-HEAD}\` (\`${FINASU_BRANCH}\`, Hook: \`${KSU_HOOK}\`) | \`${KSU_SYMS:-0}\` symbols |"
+            else
+              echo "| **FinaSU** | ❌ Disabled | Vanilla Build | \`-\` |"
+            fi
+            if [ "$KSU" = "KSU" ] && [ "$KSU_SUSFS" = "true" ]; then
+              echo "| **SuSFS** | ✅ Enabled | \`${SUSFS_VERSION:-unknown}\` (\`${SUSFS_BRANCH}\`) | \`${SUSFS_SYMS:-0}\` symbols |"
+            else
+              echo "| **SuSFS** | ❌ Disabled | Not included | \`-\` |"
+            fi
+            if [ "$NM" = "true" ]; then
+              echo "| **NoMount** | ✅ Enabled | Branch: \`${NOMOUNT_BRANCH}\` | \`${NM_SYMS:-0}\` symbols |"
+            else
+              echo "| **NoMount** | ❌ Disabled | Not included | \`-\` |"
+            fi
+            if [ "$BBG" = "true" ]; then
+              echo "| **Baseband Guard** | ✅ Enabled | LSM (\`selinux,baseband_guard\`) | \`${BBG_SYMS:-0}\` symbols |"
+            else
+              echo "| **Baseband Guard** | ❌ Disabled | Not included | \`-\` |"
+            fi
+            echo ""
+            echo "### 📦 Produced Artifacts & SHA256 Checksums"
+            echo "| File | Size | SHA256 |"
+            echo "| :--- | :--- | :--- |"
+            shopt -s nullglob
+            for f in "$RELEASE_DIR"/*.zip "$RELEASE_DIR"/*.img "$RELEASE_DIR"/config-*.txt; do
+              fname=$(basename "$f")
+              fsize=$(du -h "$f" | awk '{print $1}')
+              fsha=$(sha256sum "$f" | awk '{print $1}')
+              echo "| \`$fname\` | \`$fsize\` | \`$fsha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Environment File
         if: always()
@@ -874,7 +1047,7 @@ jobs:
   upload-all:
     name: Bundle Artifacts
     needs: build
-    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
+    if: always()
     runs-on: ubuntu-26.04
     steps:
       - name: Download Build Artifacts
@@ -924,6 +1097,7 @@ jobs:
         shell: python3 {0}
         env:
           NM_INPUT: ${{ inputs.NM }}
+          BBG_INPUT: ${{ inputs.BBG }}
           LTO_INPUT: ${{ inputs.LTO }}
           KSU_HOOK_INPUT: ${{ inputs.KSU_HOOK }}
         run: |
@@ -967,10 +1141,12 @@ jobs:
           ksrc_branch = rep.get("KERNEL_SOURCE_BRANCH", "lineage-24.0")
           finasu_branch = rep.get("FINASU_BRANCH", "dev")
           nomount_branch = rep.get("NOMOUNT_BRANCH", "dev")
+          bbg_branch = rep.get("BBG_BRANCH", "main")
 
           lto_mode = (os.environ.get("LTO_INPUT") or "full").capitalize()
           nm_enabled = "Enabled" if os.environ.get("NM_INPUT") == "true" else "Disabled"
-          ksu_hook = os.environ.get("KSU_HOOK_INPUT") or "tracepoint"
+          bbg_enabled = "Enabled" if os.environ.get("BBG_INPUT") == "true" else "Disabled"
+          ksu_hook = os.environ.get("KSU_HOOK_INPUT") or "susfs_inline"
 
           zips = sorted(os.path.basename(p) for p in glob.glob("release-artifacts/*.zip"))
           imgs = sorted(os.path.basename(p) for p in glob.glob("release-artifacts/*.img"))
@@ -993,6 +1169,7 @@ jobs:
           - **FinaSU Hook:** `{ksu_hook}`
           - **SuSFS Version:** `{susfs_ver}`
           - **NoMount:** `{nm_enabled}`
+          - **Baseband Guard (BBG):** `{bbg_enabled}`
 
           ---
 
@@ -1023,6 +1200,9 @@ jobs:
 
           ### NoMount (Last 5 Commits — `{nomount_branch}`)
           {read_file("release-artifacts/nomount_changelog.txt")}
+
+          ### Baseband Guard (Last 5 Commits — `{bbg_branch}`)
+          {read_file("release-artifacts/bbg_changelog.txt")}
           """
 
           with open("release-body.md", "w", encoding="utf-8") as out:
