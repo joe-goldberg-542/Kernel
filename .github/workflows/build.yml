@@ -262,7 +262,7 @@ jobs:
           exec > >(tee -a "$BUILD_LOGS") 2>&1
           echo "[*] Cloning kernel source from $KERNEL_SOURCE_REPO ($KERNEL_BRANCH)..."
           git clone -q --depth=1 "$KERNEL_REPO" -b "$KERNEL_BRANCH" "$KSRC"
-          LINUX_VERSION=$(make -C "$KSRC" kernelversion)
+          LINUX_VERSION=$(make -s --no-print-directory -C "$KSRC" kernelversion | tail -n 1)
           echo "LINUX_VERSION=$LINUX_VERSION" >> "$GITHUB_ENV"
           echo "[+] Kernel version: $LINUX_VERSION"
 
@@ -415,7 +415,7 @@ jobs:
               rm -f "$kroot/android/abi_gki_protected_exports_aarch64" \
                     "$kroot/android/abi_gki_protected_exports_x86_64"
 
-              SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "$kroot/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')
+              SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "$kroot/include/linux/susfs.h" | head -n 1 | awk '{print $3}' | tr -d '"')
               echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
               echo "[+] SUSFS integrated (version: ${SUSFS_VERSION:-unknown})"
             fi
@@ -650,13 +650,13 @@ jobs:
           sudo mkswap /swapfile
           sudo swapon /swapfile
 
-          sudo sysctl -w vm.swappiness=90
+          sudo sysctl -w vm.swappiness=10
           sudo sysctl -w vm.vfs_cache_pressure=200
           sudo sysctl -w vm.dirty_ratio=5
           sudo sysctl -w vm.dirty_background_ratio=2
           sudo sysctl -w vm.drop_caches=3
           sudo sysctl -w vm.overcommit_memory=1
-          echo "[+] 15GB Swap activated"
+          echo "[+] 15GB Swap activated (swappiness=10)"
 
       - name: Compile Kernel
         if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
