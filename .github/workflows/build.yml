@@ -69,7 +69,7 @@ jobs:
     steps:
       - name: Generate Build Matrix
         id: set-matrix
-        shell: python3
+        shell: python3 {0}
         env:
           BUILD_VANILLA: ${{ inputs.BUILD_VANILLA }}
           BUILD_KSU: ${{ inputs.BUILD_KSU }}
@@ -874,7 +874,7 @@ jobs:
   upload-all:
     name: Bundle Artifacts
     needs: build
-    if: always()
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'failure')
     runs-on: ubuntu-26.04
     steps:
       - name: Download Build Artifacts
@@ -921,7 +921,7 @@ jobs:
           md5sum "${files[@]}" > checksums-md5.txt
 
       - name: Prepare Release Body
-        shell: python3
+        shell: python3 {0}
         env:
           NM_INPUT: ${{ inputs.NM }}
           LTO_INPUT: ${{ inputs.LTO }}
