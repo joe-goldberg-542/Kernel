@@ -7,6 +7,11 @@ permissions:
 on:
   workflow_dispatch:
     inputs:
+      VERSION:
+        description: "Kernel release version"
+        default: "v1.0"
+        type: string
+
       TODO:
         description: "Build target"
         default: "kernel"
@@ -130,12 +135,12 @@ jobs:
       - name: Initialize Environment & Changelogs
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.VERSION }}
           KSU: ${{ matrix.KSU }}
           KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
           KSU_HOOK: ${{ inputs.KSU_HOOK }}
           NM: ${{ inputs.NM }}
           BBG: ${{ inputs.BBG }}
-          RUN_NUM: -r${{ github.run_number }}
         shell: bash
         run: |
           set -eo pipefail
@@ -166,7 +171,7 @@ jobs:
           BBG_REPO="https://github.com/vc-teahouse/Baseband-guard.git"
 
           sudo timedatectl set-timezone "$TIMEZONE" 2>/dev/null || export TZ="$TIMEZONE"
-          RELEASE="$(date +v%y.%m.%d)${RUN_NUM}"
+          RELEASE="${VERSION:-v1.0}"
 
           resolve_git_branch() {
             local repo="$1" preferred="$2" fallback="$3"
@@ -178,7 +183,7 @@ jobs:
           }
 
           generate_gh_changelog() {
-            local repo="$1" branch="$2" count="${3:-5}" output="$4"
+            local repo="$1" branch="$2" count="${3:-1}" output="$4"
             gh api "repos/${repo}/commits?sha=${branch}&per_page=${count}" \
               --jq '.[] | "- [" + .sha[0:7] + "](" + .html_url + ") " + (.commit.message | split("\n")[0])' \
               > "$output" || echo "[!] Failed to generate changelog for ${repo}@${branch}"
@@ -243,17 +248,17 @@ jobs:
           } >> "$GITHUB_ENV"
 
           echo "[*] Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH | BBG: $BBG_BRANCH"
-          echo "[*] Generating repository changelogs..."
-          git clone --depth=5 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
+          echo "[*] Generating repository changelogs (1 commit each)..."
+          git clone --depth=1 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
           (
             cd "$SUSFS_DIR"
-            git log --pretty=format:"- [%h](https://${SUSFS_URL#https://}/commit/%H) %s" -5 \
+            git log --pretty=format:"- [%h](https://${SUSFS_URL#https://}/commit/%H) %s" -1 \
               > "$RELEASE_DIR/susfs_changelog.txt"
           )
-          generate_gh_changelog "$KERNEL_SOURCE_REPO" "$KERNEL_BRANCH" 10 "$RELEASE_DIR/kernel_changelog.txt"
-          generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 5 "$RELEASE_DIR/nomount_changelog.txt"
-          generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 5 "$RELEASE_DIR/ksu_changelog.txt"
-          generate_gh_changelog "vc-teahouse/Baseband-guard" "$BBG_BRANCH" 5 "$RELEASE_DIR/bbg_changelog.txt"
+          generate_gh_changelog "$KERNEL_SOURCE_REPO" "$KERNEL_BRANCH" 1 "$RELEASE_DIR/kernel_changelog.txt"
+          generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 1 "$RELEASE_DIR/nomount_changelog.txt"
+          generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 1 "$RELEASE_DIR/ksu_changelog.txt"
+          generate_gh_changelog "vc-teahouse/Baseband-guard" "$BBG_BRANCH" 1 "$RELEASE_DIR/bbg_changelog.txt"
 
       - name: Clone Kernel Source
         shell: bash
@@ -995,7 +1000,7 @@ jobs:
             echo "### 📋 Build Overview"
             echo "| Property | Value |"
             echo "| :--- | :--- |"
-            echo "| **Kernel Name & Tag** | \`${KERNEL_NAME:-sky} ${RELEASE:-N/A}\` |"
+            echo "| **Kernel Name & Version** | \`${KERNEL_NAME:-sky} ${RELEASE:-v1.0}\` |"
             echo "| **Linux Version** | \`${LINUX_VERSION:-N/A}\` (Android ${ANDROID_RELEASE:-15}) |"
             echo "| **Kernel Source** | [\`${KERNEL_SOURCE_REPO}\`](https://github.com/${KERNEL_SOURCE_REPO}/tree/${KERNEL_SOURCE_BRANCH}) (\`${KERNEL_SOURCE_BRANCH}\`) |"
             echo "| **Compiler** | \`${COMPILER_STRING:-N/A}\` |"
@@ -1199,21 +1204,21 @@ jobs:
 
           ---
 
-          ## Changelogs
+          ## Latest Commits
 
-          ### Kernel Source (Last 10 Commits)
+          ### Kernel Source (`{ksrc_branch}`)
           {read_file("release-artifacts/kernel_changelog.txt")}
 
-          ### FinaSU (Last 5 Commits — `{finasu_branch}`)
+          ### FinaSU (`{finasu_branch}`)
           {read_file("release-artifacts/ksu_changelog.txt")}
 
-          ### SuSFS (Last 5 Commits)
+          ### SuSFS
           {read_file("release-artifacts/susfs_changelog.txt")}
 
-          ### NoMount (Last 5 Commits — `{nomount_branch}`)
+          ### NoMount (`{nomount_branch}`)
           {read_file("release-artifacts/nomount_changelog.txt")}
 
-          ### Baseband Guard (Last 5 Commits — `{bbg_branch}`)
+          ### Baseband Guard (`{bbg_branch}`)
           {read_file("release-artifacts/bbg_changelog.txt")}
           """
 
