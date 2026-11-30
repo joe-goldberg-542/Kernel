@@ -1,1 +1,1049 @@
+name: Kernel Builder
 
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      TODO:
+        description: "Build target"
+        default: "kernel"
+        type: choice
+        options:
+          - "kernel"
+          - "defconfig"
+
+      TEST:
+        description: "Test pipeline without compiling"
+        default: "no"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+
+      LTO:
+        description: "LTO optimization mode"
+        default: "full"
+        type: choice
+        options:
+          - "full"
+          - "thin"
+          - "none"
+
+      BUILD_VANILLA:
+        description: "Build Vanilla variants (Vanilla & Vanilla+NoLTO)"
+        type: boolean
+        default: false
+
+      BUILD_KSU:
+        description: "Build FinaSU + SuSFS variant"
+        type: boolean
+        default: true
+
+      KSU_HOOK:
+        description: "FinaSU syscall hook backend"
+        default: "tracepoint"
+        type: choice
+        options:
+          - "tracepoint"
+          - "susfs_inline"
+
+      NM:
+        description: "Enable NoMount support"
+        type: boolean
+        default: true
+
+env:
+  MAN_DISABLE: true
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  prepare:
+    name: Generate Matrix
+    runs-on: ubuntu-26.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+
+    steps:
+      - name: Generate Build Matrix
+        id: set-matrix
+        shell: python3
+        env:
+          BUILD_VANILLA: ${{ inputs.BUILD_VANILLA }}
+          BUILD_KSU: ${{ inputs.BUILD_KSU }}
+          KERNEL_VERSION: "6.6"
+        run: |
+          import json
+          import os
+          import sys
+
+          def env_bool(name):
+              return os.environ.get(name, "").strip().lower() in ("true", "1", "yes", "on")
+
+          kver = os.environ.get("KERNEL_VERSION", "6.6")
+          entries = []
+
+          if env_bool("BUILD_VANILLA"):
+              entries.extend([
+                  {"name": f"{kver}-Vanilla", "KSU": "no", "KSU_SUSFS": "false", "kernel_version": kver},
+                  {"name": f"{kver}-Vanilla+NoLTO", "KSU": "vnlto", "KSU_SUSFS": "false", "kernel_version": kver},
+              ])
+
+          if env_bool("BUILD_KSU"):
+              entries.append(
+                  {"name": f"{kver}-FinaSU+SUSFS", "KSU": "KSU", "KSU_SUSFS": "true", "kernel_version": kver}
+              )
+
+          if not entries:
+              print("::error::No build configuration selected! Enable BUILD_VANILLA and/or BUILD_KSU.", file=sys.stderr)
+              sys.exit(1)
+
+          matrix_json = json.dumps({"include": entries})
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={matrix_json}\n")
+
+          print(f"::notice::Generated {len(entries)} build configuration(s)", file=sys.stderr)
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: prepare
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libdw-dev gh bc bison flex libssl-dev libelf-dev \
+            cmake zlib1g-dev cpio zip python3
+
+      - name: Compile Kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KSU: ${{ matrix.KSU }}
+          KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
+          KSU_HOOK: ${{ inputs.KSU_HOOK }}
+          TODO: ${{ inputs.TODO }}
+          TEST: ${{ inputs.TEST }}
+          LTO: ${{ inputs.LTO }}
+          NM: ${{ inputs.NM }}
+          RUN_NUM: -r${{ github.run_number }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          export GIT_CLONE_PROTECTION_ACTIVE=false
+
+          WORKDIR="$(pwd)"
+          RELEASE_DIR="$WORKDIR/artifacts"
+          OUTDIR="$WORKDIR/out"
+          KSRC="$WORKDIR/ksrc"
+          mkdir -p "$RELEASE_DIR"
+
+          KERNEL_NAME="sky"
+          TIMEZONE="Asia/Kolkata"
+          KERNEL_REPO="https://github.com/suvojeet-sengupta/android_kernel_xiaomi_sm4450"
+          KERNEL_BRANCH="lineage-24.0"
+          KERNEL_DEFCONFIG="gki_defconfig"
+          KERNEL_VERSION="6.6"
+          ANDROID_RELEASE="15"
+
+          ANYKERNEL_REPO="https://github.com/osm0sis/AnyKernel3"
+          SUSFS_URL="https://gitlab.com/simonpunk/susfs4ksu"
+          SUSFS_DIR="$WORKDIR/susfs"
+          SUSFS_PATCHES="${SUSFS_DIR}/kernel_patches"
+
+          FINASU_REPO="https://github.com/LyraVoid/FinaSU.git"
+          NOMOUNT_REPO="https://github.com/maxsteeel/nomount.git"
+
+          KSU_HOOK="${KSU_HOOK:-tracepoint}"
+          KSU_EXPECTED_SIZE2="${KSU_EXPECTED_SIZE2:-0x02cc}"
+          KSU_EXPECTED_HASH2="${KSU_EXPECTED_HASH2:-2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458}"
+
+          sudo timedatectl set-timezone "$TIMEZONE" 2>/dev/null || export TZ="$TIMEZONE"
+          RELEASE="$(date +v%y.%m.%d)${RUN_NUM}"
+
+          BUILD_LOGS="$RELEASE_DIR/build.log"
+          exec > >(tee -a "$BUILD_LOGS") 2>&1
+
+          trap 'echo "SCRIPT EXIT at $(date)" >> "$BUILD_LOGS"' EXIT
+          trap 'echo "[-] ERROR at line $LINENO: [[$BASH_COMMAND]]" >> "$BUILD_LOGS"' ERR
+
+          log()     { echo -e "[*] $*"; }
+          success() { echo -e "[+] $*"; }
+          warning() { echo -e "[!] $*"; }
+          error()   { echo -e "[-] $*"; }
+
+          simplify_gh_url() {
+            echo "$1" | sed "s|https://github.com/||g; s|.git$||g"
+          }
+
+          susfs_included() {
+            [ "$KSU_SUSFS" = "true" ]
+          }
+
+          retry() {
+            local max_attempts=5 delay=2 attempt=1
+            while [ $attempt -le $max_attempts ]; do
+              if "$@"; then return 0; fi
+              error "Command failed (attempt $attempt/$max_attempts): $*"
+              log "Retrying in ${delay}s..."
+              sleep $delay
+              delay=$((delay + 1))
+              attempt=$((attempt + 1))
+            done
+            error "Command failed after $max_attempts attempts: $*" >&2
+            return 1
+          }
+
+          curl() { retry command curl "$@"; }
+          git() {
+            local cmd="$1"; shift
+            case "$cmd" in
+              clone|fetch|pull|push|ls-remote|submodule) retry command git "$cmd" "$@" ;;
+              *) command git "$cmd" "$@" ;;
+            esac
+          }
+
+          resolve_git_branch() {
+            local repo="$1" preferred="$2" fallback="$3"
+            if command git ls-remote --exit-code --heads "$repo" "$preferred" >/dev/null 2>&1; then
+              echo "$preferred"
+            else
+              warning "Branch '$preferred' not found in $repo, falling back to '$fallback'" >&2
+              echo "$fallback"
+            fi
+          }
+
+          generate_gh_changelog() {
+            local repo="$1" branch="$2" count="${3:-5}" output="$4"
+            gh api "repos/${repo}/commits?sha=${branch}&per_page=${count}" \
+              --jq '.[] | "- [" + .sha[0:7] + "](" + .html_url + ") " + (.commit.message | split("\n")[0])' \
+              > "$output" || warning "Failed to generate changelog for ${repo}@${branch}"
+          }
+
+          insert_kconfig_source() {
+            local kconfig_file="$1" source_line="$2"
+            python3 - "$kconfig_file" "$source_line" << 'PYEOF'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          line = sys.argv[2].strip()
+          if not path.exists():
+              raise SystemExit(f"[-] Missing Kconfig file: {path}")
+
+          lines = [l for l in path.read_text().splitlines(keepends=True) if l.strip() != line]
+          last_endmenu = -1
+          for i, l in enumerate(lines):
+              if l.strip() == "endmenu":
+                  last_endmenu = i
+
+          entry = line + "\n"
+          if last_endmenu != -1:
+              lines.insert(last_endmenu, entry)
+          else:
+              if lines and not lines[-1].endswith("\n"):
+                  lines[-1] += "\n"
+              lines.append(entry)
+
+          path.write_text("".join(lines))
+          PYEOF
+          }
+
+          build_and_install_pahole() {
+            local pahole_dir="$HOME/.local/src/pahole"
+            local install_prefix="$HOME/.local"
+            local bin_dir="$install_prefix/bin"
+            local lib_dir="$install_prefix/lib"
+            local start_dir="$(pwd)"
+
+            export PATH="$bin_dir:$PATH"
+            export LD_LIBRARY_PATH="$lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            mkdir -p "$bin_dir"
+
+            sudo apt-get remove -y --purge dwarves pahole 2>/dev/null || true
+            hash -r
+
+            rm -rf "$pahole_dir"
+            git clone --depth=1 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves.git "$pahole_dir"
+
+            mkdir -p "$pahole_dir/build"
+            cd "$pahole_dir/build"
+            cmake \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_INSTALL_PREFIX="$install_prefix" \
+              -DCMAKE_INSTALL_RPATH="$lib_dir" \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+              -D__LIB=lib ..
+            make -j"$(nproc)"
+            make install
+            cd "$start_dir"
+            hash -r
+
+            if ! command -v pahole >/dev/null 2>&1; then
+              error "pahole not found in PATH after install"
+              return 1
+            fi
+            success "pahole $(pahole --version | head -1) installed"
+          }
+
+          integrate_finasu_manual() {
+            local driver_dir="drivers"
+            local symlink_target="../FinaSU/kernel"
+            if [ -d "common/drivers" ]; then
+              driver_dir="common/drivers"
+              symlink_target="../../FinaSU/kernel"
+            fi
+
+            log "Cleaning previous KernelSU/FinaSU integrations..."
+            rm -rf KernelSU FinaSU "$driver_dir/kernelsu"
+            sed -i '/kernelsu/d' "$driver_dir/Makefile" 2>/dev/null || true
+            sed -i '/kernelsu/d' "$driver_dir/Kconfig" 2>/dev/null || true
+
+            log "Cloning FinaSU ($FINASU_BRANCH)..."
+            git clone -q -b "$FINASU_BRANCH" "$FINASU_REPO" ./FinaSU
+
+            if [ ! -d "./FinaSU/kernel" ]; then
+              error "FinaSU/kernel directory not found!"
+              return 1
+            fi
+
+            ln -sfn "$symlink_target" "$driver_dir/kernelsu"
+            if ! grep -q 'kernelsu/' "$driver_dir/Makefile"; then
+              printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$driver_dir/Makefile"
+            fi
+            insert_kconfig_source "$driver_dir/Kconfig" 'source "drivers/kernelsu/Kconfig"'
+
+            local finasu_ver
+            finasu_ver=$(command git -C ./FinaSU describe --tags --always 2>/dev/null || command git -C ./FinaSU rev-parse --short HEAD)
+            success "FinaSU integrated (${finasu_ver} @ ${FINASU_BRANCH})"
+          }
+
+          apply_susfs_manual() {
+            local kroot="."
+            [ -d "common/fs" ] && kroot="common"
+
+            local patch_file
+            patch_file=$(find "$SUSFS_PATCHES" -maxdepth 1 -type f -name "50_add_susfs_in_*.patch" | head -n 1)
+            if [ -z "$patch_file" ] || [ ! -f "$patch_file" ]; then
+              error "SUSFS patch not found in $SUSFS_PATCHES"
+              return 1
+            fi
+
+            local patch_name
+            patch_name=$(basename "$patch_file")
+
+            log "Copying SUSFS files into $kroot..."
+            cp -rf "$SUSFS_PATCHES/fs/"* "$kroot/fs/"
+            cp -rf "$SUSFS_PATCHES/include/linux/"* "$kroot/include/linux/"
+
+            log "Applying SUSFS patch ($patch_name)..."
+            cp -f "$patch_file" "$kroot/$patch_name"
+            (
+              cd "$kroot" || exit 1
+              patch -p1 --forward --fuzz=3 < "$patch_name"
+            )
+            rm -f "$kroot/$patch_name"
+
+            if ! grep -q 'CFLAGS_susfs.o' "$kroot/fs/Makefile"; then
+              printf '\nCFLAGS_susfs.o += -Wno-unused-function\n' >> "$kroot/fs/Makefile"
+            fi
+
+            rm -f "$kroot/android/abi_gki_protected_exports_aarch64" \
+                  "$kroot/android/abi_gki_protected_exports_x86_64"
+
+            if [ ! -f "$kroot/include/linux/susfs.h" ]; then
+              error "include/linux/susfs.h missing after SUSFS copy!"
+              return 1
+            fi
+
+            SUSFS_VERSION=$(grep -E '^#define SUSFS_VERSION' "$kroot/include/linux/susfs.h" | awk '{print $3}' | tr -d '"')
+            echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
+            success "SUSFS integrated (version: ${SUSFS_VERSION:-unknown})"
+          }
+
+          integrate_nomount_manual() {
+            local kroot="."
+            [ -d "common/fs" ] && kroot="common"
+
+            log "Cleaning previous NoMount integration..."
+            rm -rf "$WORKDIR/nomount" "$kroot/fs/nomount"
+            sed -i '/CONFIG_NOMOUNT/d' "$kroot/fs/Makefile" 2>/dev/null || true
+
+            log "Cloning NoMount ($NOMOUNT_BRANCH)..."
+            git clone -q --depth=1 -b "$NOMOUNT_BRANCH" "$NOMOUNT_REPO" "$WORKDIR/nomount"
+
+            if [ ! -d "$WORKDIR/nomount/kernel/src" ]; then
+              error "NoMount kernel/src directory not found!"
+              return 1
+            fi
+
+            mkdir -p "$kroot/fs/nomount"
+            cp -rf "$WORKDIR/nomount/kernel/src/"* "$kroot/fs/nomount/"
+            insert_kconfig_source "$kroot/fs/Kconfig" 'source "fs/nomount/Kconfig"'
+
+            if ! grep -q 'CONFIG_NOMOUNT' "$kroot/fs/Makefile"; then
+              printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$kroot/fs/Makefile"
+            fi
+            success "NoMount integrated ($NOMOUNT_BRANCH)"
+          }
+
+          FINASU_BRANCH="$(resolve_git_branch "$FINASU_REPO" "dev" "master")"
+          SUSFS_BRANCH="$(resolve_git_branch "$SUSFS_URL" "gki-android15-6.6-dev" "gki-android15-6.6")"
+          NOMOUNT_BRANCH="$(resolve_git_branch "$NOMOUNT_REPO" "dev" "master")"
+
+          log "Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH"
+
+          {
+            echo "KERNEL_VERSION=$KERNEL_VERSION"
+            echo "ANDROID_RELEASE=$ANDROID_RELEASE"
+            echo "KERNEL_SOURCE_REPO=$(simplify_gh_url "$KERNEL_REPO")"
+            echo "KERNEL_SOURCE_BRANCH=$KERNEL_BRANCH"
+            echo "FINASU_BRANCH=$FINASU_BRANCH"
+            echo "SUSFS_BRANCH=$SUSFS_BRANCH"
+            echo "NOMOUNT_BRANCH=$NOMOUNT_BRANCH"
+            echo "KERNEL_NAME=$KERNEL_NAME"
+            echo "RELEASE_NAME=$KERNEL_NAME $RELEASE"
+            echo "RELEASE=$RELEASE"
+          } >> "$GITHUB_ENV"
+
+          log "Cloning kernel source from $(simplify_gh_url "$KERNEL_REPO") ($KERNEL_BRANCH)"
+          git clone -q --depth=1 "$KERNEL_REPO" -b "$KERNEL_BRANCH" "$KSRC"
+
+          cd "$KSRC"
+          LINUX_VERSION=$(make kernelversion)
+          echo "LINUX_VERSION=$LINUX_VERSION" >> "$GITHUB_ENV"
+          cd "$WORKDIR"
+
+          case "$KSU" in
+            "KSU")   VARIANT="FinaSU" ;;
+            "vnlto") VARIANT="Vanilla+NoLTO" ;;
+            *)       VARIANT="Vanilla" ;;
+          esac
+
+          if [ "$KSU" = "KSU" ] && susfs_included; then
+            VARIANT+="+SuSFS"
+            if [ "$KSU_HOOK" = "susfs_inline" ]; then
+              VARIANT+="+Inline"
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            VARIANT+="+NoMount"
+          fi
+          echo "VARIANT=$VARIANT" >> "$GITHUB_ENV"
+
+          log "Generating repository changelogs..."
+          git clone --depth=5 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
+          (
+            cd "$SUSFS_DIR"
+            git log --pretty=format:"- [%h](https://${SUSFS_URL#https://}/commit/%H) %s" -5 \
+              > "$RELEASE_DIR/susfs_changelog.txt"
+          )
+          generate_gh_changelog "$(simplify_gh_url "$KERNEL_REPO")" "$KERNEL_BRANCH" 10 "$RELEASE_DIR/kernel_changelog.txt"
+          generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 5 "$RELEASE_DIR/nomount_changelog.txt"
+          generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 5 "$RELEASE_DIR/ksu_changelog.txt"
+
+          echo "::group::[*] Downloading Neutron Clang"
+          CLANG_BIN="$WORKDIR/neutron-clang/bin"
+          mkdir -p "$WORKDIR/neutron-clang"
+          cd "$WORKDIR/neutron-clang"
+          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
+          bash <(curl -s "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") --patch=glibc
+          cd "$WORKDIR"
+
+          if [ ! -d "$CLANG_BIN" ]; then
+            error "Clang not found in ${CLANG_BIN}."
+            exit 1
+          fi
+          export PATH="${CLANG_BIN}:$PATH"
+          COMPILER_STRING=$(clang -v 2>&1 | head -n 1 | sed 's/(https..*//; s/ version//')
+          echo "COMPILER_STRING=$COMPILER_STRING" >> "$GITHUB_ENV"
+          echo "::endgroup::"
+
+          cd "$KSRC"
+
+          echo "::group::[+] Building pahole"
+          build_and_install_pahole
+          echo "::endgroup::"
+
+          echo "::group::[+] Applying integrations"
+          if [ "$KSU" = "KSU" ]; then
+            integrate_finasu_manual
+            if susfs_included; then
+              apply_susfs_manual
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            integrate_nomount_manual
+          fi
+          echo "::endgroup::"
+
+          set +eo pipefail
+
+          if [ "$KSU" = "vnlto" ]; then
+            LTO="none"
+          fi
+
+          export KCFLAGS="-w"
+          MAKE_ARGS=(
+            LLVM=1
+            LLVM_IAS=1
+            ARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            EXTRA_CFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            -j"$(nproc --all)"
+            O="$OUTDIR"
+          )
+
+          KSU_MAKE_ARGS=()
+          if [ "$KSU" = "KSU" ]; then
+            KSU_MAKE_ARGS+=(
+              KSU_REQUIRE_PREINIT=1
+              KSU_EXPECTED_SIZE2="$KSU_EXPECTED_SIZE2"
+              KSU_EXPECTED_HASH2="$KSU_EXPECTED_HASH2"
+              KSU_SECOND_SIGNATURE_RELEASE=1
+            )
+          fi
+
+          if [ "${LTO:-full}" = "thin" ]; then
+            log "Configuring ThinLTO linker shim"
+            LINKER_SHIM="$WORKDIR/clang-lto-linker"
+            cat > "$LINKER_SHIM" << 'SHIM'
+          #!/usr/bin/env bash
+          JOBCOUNT=$(( $(nproc --all) / 2 ))
+          exec ld.lld "$@" --thinlto-jobs=$JOBCOUNT
+          SHIM
+            chmod +x "$LINKER_SHIM"
+            MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
+          fi
+
+          echo "::group::[*] Generating & verifying .config"
+          if [ -f "arch/arm64/configs/vendor/parrot_perf.config" ]; then
+            sed -i '/CONFIG_LOCALVERSION/d' arch/arm64/configs/vendor/parrot_perf.config
+            make "${MAKE_ARGS[@]}" "$KERNEL_DEFCONFIG" vendor/parrot_perf.config
+          else
+            make "${MAKE_ARGS[@]}" "$KERNEL_DEFCONFIG"
+          fi
+
+          ./scripts/config --file "$OUTDIR/.config" \
+            -d RCU_TRACE \
+            -e TCP_CONG_ADVANCED \
+            -e TCP_CONG_BBR \
+            -e DEFAULT_BBR \
+            -d DEFAULT_CUBIC \
+            -d DEFAULT_RENO \
+            --set-str DEFAULT_TCP_CONG "bbr" \
+            -e NET_SCHED \
+            -e NET_SCH_FQ \
+            -e NET_SCH_FQ_CODEL
+
+          if [ "$KSU" = "KSU" ]; then
+            ./scripts/config --file "$OUTDIR/.config" \
+              -e KSU \
+              -e KPROBES \
+              -e KALLSYMS \
+              -e KALLSYMS_ALL \
+              -e EXT4_FS \
+              -e HEADERS_INSTALL \
+              -e OVERLAY_FS \
+              -d KSU_MANUAL_HOOK
+
+            if susfs_included; then
+              ./scripts/config --file "$OUTDIR/.config" \
+                -e KSU_SUSFS \
+                -e THREAD_INFO_IN_TASK \
+                -e KSU_SUSFS_SUS_MAP \
+                -e KSU_SUSFS_SUS_PATH \
+                -e KSU_SUSFS_SUS_MOUNT \
+                -e KSU_SUSFS_SUS_KSTAT \
+                -e KSU_SUSFS_SPOOF_UNAME \
+                -e KSU_SUSFS_ENABLE_LOG \
+                -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+                -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+                -e KSU_SUSFS_OPEN_REDIRECT \
+                -e KSU_SUSFS_SUS_MEMFD \
+                -e KSU_SUSFS_PRIORITY_UID_FILTER \
+                -e KSU_SUSFS_SUS_PROC_FD_LINK
+
+              if [ "$KSU_HOOK" = "susfs_inline" ]; then
+                ./scripts/config --file "$OUTDIR/.config" \
+                  -d KSU_HOOK_TRACEPOINT \
+                  -e KSU_HOOK_SUSFS_INLINE
+              else
+                ./scripts/config --file "$OUTDIR/.config" \
+                  -e KSU_HOOK_TRACEPOINT \
+                  -d KSU_HOOK_SUSFS_INLINE
+              fi
+            else
+              ./scripts/config --file "$OUTDIR/.config" \
+                -e KSU_HOOK_TRACEPOINT \
+                -d KSU_HOOK_SUSFS_INLINE
+            fi
+          fi
+
+          if [ "$NM" = "true" ]; then
+            ./scripts/config --file "$OUTDIR/.config" -e NOMOUNT
+          fi
+
+          LATEST_COMMIT_HASH=$(git rev-parse --short=12 HEAD)
+          ./scripts/config --file "$OUTDIR/.config" \
+            --set-str CONFIG_LOCALVERSION "-android15-11-g${LATEST_COMMIT_HASH}" \
+            -d CONFIG_LOCALVERSION_AUTO
+
+          case "${LTO:-full}" in
+            "full")
+              ./scripts/config --file "$OUTDIR/.config" \
+                -d LTO_NONE -d LTO_CLANG_THIN -e LTO_CLANG -e LTO_CLANG_FULL
+              ;;
+            "thin")
+              ./scripts/config --file "$OUTDIR/.config" \
+                -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG -e LTO_CLANG_THIN
+              ;;
+            "none")
+              ./scripts/config --file "$OUTDIR/.config" \
+                -e LTO_NONE -d LTO_CLANG -d LTO_CLANG_FULL -d LTO_CLANG_THIN
+              ;;
+          esac
+
+          make "${MAKE_ARGS[@]}" olddefconfig > /dev/null
+          echo "::endgroup::"
+
+          for opt in CONFIG_TCP_CONG_BBR CONFIG_NET_SCH_FQ; do
+            if ! grep -q "^${opt}=y$" "$OUTDIR/.config"; then
+              error "Required tuning option missing in .config: ${opt}=y"
+              exit 1
+            fi
+          done
+
+          if ! grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' "$OUTDIR/.config"; then
+            error 'CONFIG_DEFAULT_TCP_CONG="bbr" not set in .config!'
+            exit 1
+          fi
+
+          if [ "$KSU" = "KSU" ]; then
+            for opt in CONFIG_KSU CONFIG_KPROBES CONFIG_KALLSYMS_ALL CONFIG_EXT4_FS CONFIG_HEADERS_INSTALL; do
+              if ! grep -q "^${opt}=y$" "$OUTDIR/.config"; then
+                error "Required FinaSU option missing in .config: ${opt}=y"
+                exit 1
+              fi
+            done
+
+            if susfs_included && ! grep -q "^CONFIG_KSU_SUSFS=y$" "$OUTDIR/.config"; then
+              error "CONFIG_KSU_SUSFS=y is not enabled in .config!"
+              exit 1
+            fi
+          fi
+
+          if [ "$NM" = "true" ] && ! grep -q "^CONFIG_NOMOUNT=y$" "$OUTDIR/.config"; then
+            error "CONFIG_NOMOUNT=y not enabled in .config!"
+            exit 1
+          fi
+
+          if [ "$TEST" = "yes" ]; then
+            success "Pipeline test done"
+            echo "test-${VARIANT}" > "$RELEASE_DIR/test-${VARIANT}.zip"
+            exit 0
+          fi
+
+          if [ "$TODO" = "defconfig" ]; then
+            log "Saving defconfig"
+            cp "$OUTDIR/.config" "$RELEASE_DIR/config-${VARIANT}.txt"
+            exit 0
+          fi
+
+          echo "::group::[*] Swap & Memory Optimization"
+          for sf in /swapfile /mnt/swapfile; do
+            if [ -f "$sf" ]; then
+              sudo swapoff "$sf" 2>/dev/null || true
+              sudo rm -f "$sf"
+            fi
+          done
+
+          sudo fallocate -l 15G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=15360 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+
+          sudo sysctl -w vm.swappiness=90
+          sudo sysctl -w vm.vfs_cache_pressure=200
+          sudo sysctl -w vm.dirty_ratio=5
+          sudo sysctl -w vm.dirty_background_ratio=2
+          sudo sysctl -w vm.drop_caches=3
+          sudo sysctl -w vm.overcommit_memory=1
+          echo "::endgroup::"
+
+          set -eo pipefail
+          echo "::group::[*] Building Kernel"
+          make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}"
+          echo "::endgroup::"
+
+          KERNEL_IMAGE="$OUTDIR/arch/arm64/boot/Image"
+          if [ ! -f "$KERNEL_IMAGE" ]; then
+            error "$KERNEL_IMAGE not found!"
+            exit 1
+          fi
+
+          cd "$WORKDIR"
+          git clone -q --depth=1 "$ANYKERNEL_REPO" anykernel
+          git clone -q --depth=1 -b arm64-tools "$ANYKERNEL_REPO" anykernel-arm64
+          cp -rf anykernel-arm64/tools/* anykernel/tools/
+          rm -rf anykernel-arm64
+
+          rm -rf anykernel/.git anykernel/.github anykernel/modules anykernel/patch anykernel/ramdisk anykernel/README.md
+
+          cat > "$WORKDIR/anykernel/anykernel.sh" << EOF
+          properties() { '
+          kernel.string=${KERNEL_NAME} ${RELEASE} (${LINUX_VERSION}) ${VARIANT}
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=1;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          EOF
+
+          chmod 755 "$WORKDIR/anykernel/anykernel.sh"
+          chmod -R 755 "$WORKDIR/anykernel/tools"
+
+          printf '%s\n' "${KERNEL_NAME} ${RELEASE} | Linux ${LINUX_VERSION} | ${VARIANT}" > "$WORKDIR/anykernel/banner"
+
+          AK3_ZIP_NAME="${KERNEL_NAME}-${VARIANT}-${RELEASE}-${LINUX_VERSION}.zip"
+          cd "$WORKDIR/anykernel"
+          cp "$KERNEL_IMAGE" .
+          zip -r9 "$RELEASE_DIR/$AK3_ZIP_NAME" ./*
+          cd "$WORKDIR"
+
+          echo "BASE_NAME=${KERNEL_NAME}-${VARIANT}" >> "$GITHUB_ENV"
+          success "Packaged AnyKernel3 archive: $AK3_ZIP_NAME"
+
+      - name: Package Boot Image
+        if: inputs.TODO != 'defconfig' && inputs.TEST == 'no'
+        env:
+          BOOT_IMG_URL: "https://www.dropbox.com/scl/fi/zgie9z9goz3s5rgnmrzw1/pixelboot.img?rlkey=im9attz4iku3ogkt08l4bovjh&st=0abkpbzt&dl=1"
+        shell: bash
+        run: |
+          set -eo pipefail
+          echo "::group::[*] Packaging Boot Image"
+          mkdir -p repack/extracted repack/output
+
+          git clone -q --depth=1 \
+            https://android.googlesource.com/platform/system/tools/mkbootimg \
+            repack/mkbootimg_tool
+          git clone -q --depth=1 \
+            https://android.googlesource.com/platform/external/avb \
+            repack/avb_tool
+
+          curl -L "$BOOT_IMG_URL" -o repack/stock_boot.img
+
+          PARTITION_SIZE=$(stat -c %s "repack/stock_boot.img")
+          if [ "$PARTITION_SIZE" -lt 15000000 ]; then
+            echo "::error::Corrupt boot image downloaded (Size: $PARTITION_SIZE bytes)."
+            exit 1
+          fi
+
+          export IMAGE_PATH="$PWD/out/arch/arm64/boot/Image"
+          if [ ! -f "$IMAGE_PATH" ]; then
+            echo "::error::Compiled kernel Image does not exist at $IMAGE_PATH"
+            exit 1
+          fi
+
+          python3 repack/mkbootimg_tool/unpack_bootimg.py \
+            --boot_img repack/stock_boot.img \
+            --out repack/extracted > repack/extracted/configs.txt
+
+          python3 - << 'EOF'
+          import os, subprocess, sys
+
+          config = {}
+          with open("repack/extracted/configs.txt") as f:
+              for line in f:
+                  if ":" in line:
+                      k, v = line.split(":", 1)
+                      config[k.strip().lower().replace("_", " ")] = v.strip()
+
+          hdr = config.get("boot image header version") or config.get("header version") or "4"
+          page = config.get("page size") or "4096"
+          cmd_args = config.get("command line args") or config.get("command line") or config.get("cmdline") or ""
+          board = config.get("name") or config.get("board name") or config.get("board") or ""
+          os_ver = config.get("os version") or ""
+          os_patch = config.get("os patch level") or ""
+
+          cmd = [
+              "python3", "repack/mkbootimg_tool/mkbootimg.py",
+              "--kernel", os.environ["IMAGE_PATH"],
+              "--header_version", str(hdr),
+              "--pagesize", str(page),
+              "--output", "repack/output/boot.img"
+          ]
+
+          if cmd_args: cmd.extend(["--cmdline", cmd_args])
+          if board: cmd.extend(["--board", board])
+          if os_ver and os_ver != "None": cmd.extend(["--os_version", os_ver])
+          if os_patch and os_patch != "None": cmd.extend(["--os_patch_level", os_patch])
+
+          for part in ("ramdisk", "dtb", "dtbo"):
+              p = f"repack/extracted/{part}"
+              if os.path.exists(p):
+                  cmd.extend([f"--{part}", p])
+
+          if subprocess.run(cmd).returncode != 0:
+              print("::error::mkbootimg repack failed.")
+              sys.exit(1)
+          EOF
+
+          python3 repack/avb_tool/avbtool.py add_hash_footer \
+            --image "repack/output/boot.img" \
+            --partition_name boot \
+            --partition_size "$PARTITION_SIZE" \
+            --key "repack/avb_tool/test/data/testkey_rsa2048.pem" \
+            --algorithm SHA256_RSA2048
+
+          BOOT_IMG_NAME="${KERNEL_NAME}-${VARIANT}-${RELEASE}-${LINUX_VERSION}-boot.img"
+          cp repack/output/boot.img "artifacts/$BOOT_IMG_NAME"
+          echo "::endgroup::"
+
+      - name: Save Build Environment
+        if: always()
+        run: |
+          cat > "build-env-${{ matrix.name }}.txt" << EOF
+          RELEASE_REPO=${{ github.repository }}
+          RELEASE_NAME=${{ env.RELEASE_NAME }}
+          RELEASE=${{ env.RELEASE }}
+          LINUX_VERSION=${{ env.LINUX_VERSION }}
+          COMPILER_STRING=${{ env.COMPILER_STRING }}
+          SUSFS_VERSION=${{ env.SUSFS_VERSION }}
+          BASE_NAME=${{ env.BASE_NAME }}
+          KSU_SUSFS=${{ matrix.KSU_SUSFS }}
+          KERNEL_VERSION=${{ env.KERNEL_VERSION }}
+          ANDROID_RELEASE=${{ env.ANDROID_RELEASE }}
+          KERNEL_SOURCE_REPO=${{ env.KERNEL_SOURCE_REPO }}
+          KERNEL_SOURCE_BRANCH=${{ env.KERNEL_SOURCE_BRANCH }}
+          FINASU_BRANCH=${{ env.FINASU_BRANCH }}
+          SUSFS_BRANCH=${{ env.SUSFS_BRANCH }}
+          NOMOUNT_BRANCH=${{ env.NOMOUNT_BRANCH }}
+          BUILD_VARIANT=${{ matrix.name }}
+          EOF
+
+          if find . -name "*.rej" -type f | grep -q .; then
+            mkdir -p "rejected-patches-${{ matrix.name }}"
+            find . -name "*.rej" -type f -exec sh -c \
+              'cp "$1" "rejected-patches-${{ matrix.name }}/$(echo "$1" | sed "s|^\./||; s|/|_|g")"' _ {} \;
+          fi
+
+      - name: Upload Environment File
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-env-${{ matrix.name }}-${{ github.run_number }}
+          path: |
+            build-env-${{ matrix.name }}.txt
+            rejected-patches-${{ matrix.name }}/
+          retention-days: 1
+
+      - name: Upload Build Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: build-${{ matrix.name }}-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 1
+
+  upload-all:
+    name: Bundle Artifacts
+    needs: build
+    if: always()
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: downloaded-artifacts
+          pattern: build-*
+          merge-multiple: true
+
+      - name: Upload Combined Artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: all-builds-${{ github.run_number }}
+          retention-days: 7
+          path: |
+            downloaded-artifacts/*.txt
+            downloaded-artifacts/*.zip
+            downloaded-artifacts/*.img
+            downloaded-artifacts/*.log
+
+  release:
+    name: Publish Release
+    needs: build
+    if: success() && inputs.TODO != 'defconfig' && inputs.TEST == 'no'
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          path: release-artifacts
+          pattern: build-*
+          merge-multiple: true
+
+      - name: Generate Checksums
+        run: |
+          cd release-artifacts
+          shopt -s nullglob
+          files=(*.zip *.img)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::No .zip or .img files found to checksum!"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > checksums.txt
+          md5sum "${files[@]}" > checksums-md5.txt
+
+      - name: Prepare Release Body
+        shell: python3
+        env:
+          NM_INPUT: ${{ inputs.NM }}
+          LTO_INPUT: ${{ inputs.LTO }}
+          KSU_HOOK_INPUT: ${{ inputs.KSU_HOOK }}
+        run: |
+          import glob
+          import os
+
+          def read_file(path, default="*No changelog available*"):
+              if os.path.isfile(path):
+                  with open(path, encoding="utf-8") as f:
+                      content = f.read().strip()
+                      return content if content else default
+              return default
+
+          def parse_env(path):
+              data = {}
+              with open(path, encoding="utf-8") as f:
+                  for line in f:
+                      line = line.strip()
+                      if "=" in line:
+                          k, v = line.split("=", 1)
+                          if k:
+                              data[k] = v
+              return data
+
+          env_files = sorted(glob.glob("release-artifacts/build-env-*.txt"))
+          if not env_files:
+              raise SystemExit("ERROR: No build-env-*.txt files found in release-artifacts/")
+
+          builds = [parse_env(p) for p in env_files]
+          rep = next((b for b in builds if b.get("KSU_SUSFS") == "true"), builds[0])
+
+          repo = rep["RELEASE_REPO"]
+          tag = rep["RELEASE"]
+          release_name = rep["RELEASE_NAME"]
+          linux_ver = rep.get("LINUX_VERSION", "6.6")
+          kver = rep.get("KERNEL_VERSION", "6.6")
+          android_rel = rep.get("ANDROID_RELEASE", "15")
+          compiler = rep.get("COMPILER_STRING", "Clang")
+          susfs_ver = rep.get("SUSFS_VERSION") or "Not included"
+          ksrc_repo = rep.get("KERNEL_SOURCE_REPO", "suvojeet-sengupta/android_kernel_xiaomi_sm4450")
+          ksrc_branch = rep.get("KERNEL_SOURCE_BRANCH", "lineage-24.0")
+          finasu_branch = rep.get("FINASU_BRANCH", "dev")
+          nomount_branch = rep.get("NOMOUNT_BRANCH", "dev")
+
+          lto_mode = (os.environ.get("LTO_INPUT") or "full").capitalize()
+          nm_enabled = "Enabled" if os.environ.get("NM_INPUT") == "true" else "Disabled"
+          ksu_hook = os.environ.get("KSU_HOOK_INPUT") or "tracepoint"
+
+          zips = sorted(os.path.basename(p) for p in glob.glob("release-artifacts/*.zip"))
+          imgs = sorted(os.path.basename(p) for p in glob.glob("release-artifacts/*.img"))
+
+          zip_links = "\n".join(
+              f"- [`{z}`](https://github.com/{repo}/releases/download/{tag}/{z})" for z in zips
+          ) or "- *No AnyKernel3 archives found*"
+
+          img_links = "\n".join(
+              f"- [`{img}`](https://github.com/{repo}/releases/download/{tag}/{img})" for img in imgs
+          ) or "- *No boot images found*"
+
+          body = f"""### {release_name} (Android {android_rel} | Linux {linux_ver})
+
+          ## Build Information
+          - **Kernel Version:** `{linux_ver}` (`Android{android_rel}-{kver}`)
+          - **Kernel Source:** [`{ksrc_repo}`](https://github.com/{ksrc_repo}/tree/{ksrc_branch}) (`{ksrc_branch}`)
+          - **Compiler:** `{compiler}`
+          - **LTO Mode:** `{lto_mode}`
+          - **FinaSU Hook:** `{ksu_hook}`
+          - **SuSFS Version:** `{susfs_ver}`
+          - **NoMount:** `{nm_enabled}`
+
+          ---
+
+          ## Downloads
+
+          ### AnyKernel3 Flashable Zips
+          {zip_links}
+
+          ### Boot Images
+          {img_links}
+
+          ### Checksums
+          - [`checksums.txt` (SHA256)](https://github.com/{repo}/releases/download/{tag}/checksums.txt)
+          - [`checksums-md5.txt` (MD5)](https://github.com/{repo}/releases/download/{tag}/checksums-md5.txt)
+
+          ---
+
+          ## Changelogs
+
+          ### Kernel Source (Last 10 Commits)
+          {read_file("release-artifacts/kernel_changelog.txt")}
+
+          ### FinaSU (Last 5 Commits — `{finasu_branch}`)
+          {read_file("release-artifacts/ksu_changelog.txt")}
+
+          ### SuSFS (Last 5 Commits)
+          {read_file("release-artifacts/susfs_changelog.txt")}
+
+          ### NoMount (Last 5 Commits — `{nomount_branch}`)
+          {read_file("release-artifacts/nomount_changelog.txt")}
+          """
+
+          with open("release-body.md", "w", encoding="utf-8") as out:
+              out.write(body.strip() + "\n")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ghenv:
+              ghenv.write(f"RELEASE={tag}\n")
+              ghenv.write(f"RELEASE_NAME={release_name}\n")
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v3.0.3
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          repository: ${{ github.repository }}
+          name: ${{ env.RELEASE_NAME }}
+          tag_name: ${{ env.RELEASE }}
+          body_path: release-body.md
+          prerelease: true
+          files: |
+            release-artifacts/*.zip
+            release-artifacts/*.img
+            release-artifacts/checksums.txt
+            release-artifacts/checksums-md5.txt
