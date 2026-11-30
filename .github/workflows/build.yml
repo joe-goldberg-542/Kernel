@@ -277,12 +277,29 @@ jobs:
           set -eo pipefail
           exec > >(tee -a "$BUILD_LOGS") 2>&1
 
+          retry_cmd() {
+            local n=1 max=5 delay=3
+            while [ $n -le $max ]; do
+              if "$@"; then return 0; fi
+              echo "[!] Command failed (attempt $n/$max), retrying in ${delay}s..."
+              sleep $delay
+              n=$((n + 1))
+            done
+            return 1
+          }
+
           echo "[*] Downloading Neutron Clang..."
           CLANG_BIN="$WORKDIR/neutron-clang/bin"
           mkdir -p "$WORKDIR/neutron-clang"
           cd "$WORKDIR/neutron-clang"
-          bash <(curl -sL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") -S
-          bash <(curl -sL "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman") --patch=glibc
+          curl -sLo antman "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+          chmod +x antman
+          retry_cmd ./antman -S
+
+          if ! "$CLANG_BIN/clang" -v >/dev/null 2>&1; then
+            echo "[*] Applying glibc patch..."
+            retry_cmd ./antman --patch=glibc
+          fi
           cd "$WORKDIR"
 
           if [ ! -d "$CLANG_BIN" ]; then
@@ -305,7 +322,7 @@ jobs:
 
           sudo apt-get remove -y --purge dwarves pahole 2>/dev/null || true
           rm -rf "$PAHOLE_DIR"
-          git clone -q --depth=1 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves.git "$PAHOLE_DIR"
+          retry_cmd git clone -q --depth=1 --recurse-submodules --shallow-submodules https://github.com/acmel/dwarves.git "$PAHOLE_DIR"
 
           mkdir -p "$PAHOLE_DIR/build"
           cd "$PAHOLE_DIR/build"
