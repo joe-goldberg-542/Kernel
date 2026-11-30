@@ -469,6 +469,11 @@ jobs:
           exec > >(tee -a "$BUILD_LOGS") 2>&1
           cd "$KSRC"
 
+          export CC="clang"
+          export CXX="clang++"
+          export KCFLAGS="-w"
+          export HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+
           if [ "$KSU" = "vnlto" ]; then
             LTO="none"
           fi
@@ -479,6 +484,8 @@ jobs:
             ARCH=arm64
             CROSS_COMPILE=aarch64-linux-gnu-
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            EXTRA_CFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
             -j"$(nproc --all)"
             O="$OUTDIR"
           )
@@ -650,13 +657,13 @@ jobs:
           sudo mkswap /swapfile
           sudo swapon /swapfile
 
-          sudo sysctl -w vm.swappiness=10
+          sudo sysctl -w vm.swappiness=90
           sudo sysctl -w vm.vfs_cache_pressure=200
           sudo sysctl -w vm.dirty_ratio=5
           sudo sysctl -w vm.dirty_background_ratio=2
           sudo sysctl -w vm.drop_caches=3
           sudo sysctl -w vm.overcommit_memory=1
-          echo "[+] 15GB Swap activated (swappiness=10)"
+          echo "[+] 15GB Swap activated (swappiness=90)"
 
       - name: Compile Kernel
         if: inputs.TEST == 'no' && inputs.TODO != 'defconfig'
@@ -675,7 +682,11 @@ jobs:
             LTO="none"
           fi
 
+          export CC="clang"
+          export CXX="clang++"
           export KCFLAGS="-w"
+          export HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+
           MAKE_ARGS=(
             LLVM=1
             LLVM_IAS=1
@@ -709,7 +720,7 @@ jobs:
             MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
           fi
 
-          make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}"
+          make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}" CC="clang" CXX="clang++"
 
           BUILD_END=$(date +%s)
           ELAPSED=$((BUILD_END - BUILD_START))
