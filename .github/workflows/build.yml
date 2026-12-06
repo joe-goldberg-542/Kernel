@@ -60,11 +60,6 @@ on:
         type: boolean
         default: true
 
-      BBG:
-        description: "Enable Baseband Guard (BBG) LSM"
-        type: boolean
-        default: true
-
 env:
   MAN_DISABLE: true
   DEBIAN_FRONTEND: noninteractive
@@ -140,7 +135,6 @@ jobs:
           KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
           KSU_HOOK: ${{ inputs.KSU_HOOK }}
           NM: ${{ inputs.NM }}
-          BBG: ${{ inputs.BBG }}
         shell: bash
         run: |
           set -eo pipefail
@@ -168,7 +162,6 @@ jobs:
 
           FINASU_REPO="https://github.com/LyraVoid/FinaSU.git"
           NOMOUNT_REPO="https://github.com/maxsteeel/nomount.git"
-          BBG_REPO="https://github.com/vc-teahouse/Baseband-guard.git"
 
           sudo timedatectl set-timezone "$TIMEZONE" 2>/dev/null || export TZ="$TIMEZONE"
           RELEASE="${VERSION:-v1.0}"
@@ -192,7 +185,6 @@ jobs:
           FINASU_BRANCH="$(resolve_git_branch "$FINASU_REPO" "dev" "master")"
           SUSFS_BRANCH="$(resolve_git_branch "$SUSFS_URL" "gki-android15-6.6-dev" "gki-android15-6.6")"
           NOMOUNT_BRANCH="$(resolve_git_branch "$NOMOUNT_REPO" "dev" "master")"
-          BBG_BRANCH="$(resolve_git_branch "$BBG_REPO" "main" "master")"
 
           case "$KSU" in
             "KSU")   VARIANT="FinaSU" ;;
@@ -209,10 +201,6 @@ jobs:
 
           if [ "$NM" = "true" ]; then
             VARIANT+="+NoMount"
-          fi
-
-          if [ "$BBG" = "true" ]; then
-            VARIANT+="+BBG"
           fi
 
           KERNEL_SOURCE_REPO=$(echo "$KERNEL_REPO" | sed "s|https://github.com/||g; s|.git$||g")
@@ -237,17 +225,15 @@ jobs:
             echo "SUSFS_PATCHES=$SUSFS_PATCHES"
             echo "FINASU_REPO=$FINASU_REPO"
             echo "NOMOUNT_REPO=$NOMOUNT_REPO"
-            echo "BBG_REPO=$BBG_REPO"
             echo "FINASU_BRANCH=$FINASU_BRANCH"
             echo "SUSFS_BRANCH=$SUSFS_BRANCH"
             echo "NOMOUNT_BRANCH=$NOMOUNT_BRANCH"
-            echo "BBG_BRANCH=$BBG_BRANCH"
             echo "RELEASE=$RELEASE"
             echo "RELEASE_NAME=$KERNEL_NAME $RELEASE"
             echo "VARIANT=$VARIANT"
           } >> "$GITHUB_ENV"
 
-          echo "[*] Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH | BBG: $BBG_BRANCH"
+          echo "[*] Resolved branches -> FinaSU: $FINASU_BRANCH | SUSFS: $SUSFS_BRANCH | NoMount: $NOMOUNT_BRANCH"
           echo "[*] Generating repository changelogs (1 commit each)..."
           git clone --depth=1 -q "$SUSFS_URL" -b "$SUSFS_BRANCH" "$SUSFS_DIR"
           (
@@ -258,7 +244,6 @@ jobs:
           generate_gh_changelog "$KERNEL_SOURCE_REPO" "$KERNEL_BRANCH" 1 "$RELEASE_DIR/kernel_changelog.txt"
           generate_gh_changelog "maxsteeel/nomount" "$NOMOUNT_BRANCH" 1 "$RELEASE_DIR/nomount_changelog.txt"
           generate_gh_changelog "LyraVoid/FinaSU" "$FINASU_BRANCH" 1 "$RELEASE_DIR/ksu_changelog.txt"
-          generate_gh_changelog "vc-teahouse/Baseband-guard" "$BBG_BRANCH" 1 "$RELEASE_DIR/bbg_changelog.txt"
 
       - name: Clone Kernel Source
         shell: bash
@@ -342,12 +327,11 @@ jobs:
           export LD_LIBRARY_PATH="$LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           echo "[+] pahole $(pahole --version | head -1) installed"
 
-      - name: Integrate FinaSU, SuSFS, NoMount & Baseband Guard
+      - name: Integrate FinaSU, SuSFS & NoMount
         env:
           KSU: ${{ matrix.KSU }}
           KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
           NM: ${{ inputs.NM }}
-          BBG: ${{ inputs.BBG }}
         shell: bash
         run: |
           set -eo pipefail
@@ -463,18 +447,6 @@ jobs:
             echo "[+] NoMount integrated ($NOMOUNT_BRANCH)"
           fi
 
-          if [ "$BBG" = "true" ]; then
-            kroot="."
-            [ -d "common/security" ] && kroot="common"
-            echo "[*] Integrating Baseband Guard (BBG)..."
-            (
-              cd "$kroot"
-              wget -qO- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash
-              sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
-            )
-            echo "[+] Baseband Guard integrated"
-          fi
-
       - name: Generate & Verify Defconfig
         env:
           KSU: ${{ matrix.KSU }}
@@ -482,7 +454,6 @@ jobs:
           KSU_HOOK: ${{ inputs.KSU_HOOK }}
           LTO: ${{ inputs.LTO }}
           NM: ${{ inputs.NM }}
-          BBG: ${{ inputs.BBG }}
           TEST: ${{ inputs.TEST }}
           TODO: ${{ inputs.TODO }}
         shell: bash
@@ -579,11 +550,6 @@ jobs:
             ./scripts/config --file "$OUTDIR/.config" -e NOMOUNT
           fi
 
-          if [ "$BBG" = "true" ]; then
-            ./scripts/config --file "$OUTDIR/.config" -e BBG
-            sed -i '/^CONFIG_LSM=/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ }' "$OUTDIR/.config"
-          fi
-
           LATEST_COMMIT_HASH=$(git rev-parse --short=12 HEAD)
           ./scripts/config --file "$OUTDIR/.config" \
             --set-str CONFIG_LOCALVERSION "-android15-11-g${LATEST_COMMIT_HASH}" \
@@ -635,17 +601,6 @@ jobs:
           if [ "$NM" = "true" ] && ! grep -q "^CONFIG_NOMOUNT=y$" "$OUTDIR/.config"; then
             echo "[-] CONFIG_NOMOUNT=y not enabled in .config!"
             exit 1
-          fi
-
-          if [ "$BBG" = "true" ]; then
-            if ! grep -q "^CONFIG_BBG=y$" "$OUTDIR/.config"; then
-              echo "[-] CONFIG_BBG=y not enabled in .config!"
-              exit 1
-            fi
-            if ! grep -q '^CONFIG_LSM=.*baseband_guard' "$OUTDIR/.config"; then
-              echo "[-] baseband_guard missing from CONFIG_LSM in .config!"
-              exit 1
-            fi
           fi
 
           if [ "$TEST" = "yes" ]; then
@@ -756,7 +711,6 @@ jobs:
           KSU: ${{ matrix.KSU }}
           KSU_SUSFS: ${{ matrix.KSU_SUSFS }}
           NM: ${{ inputs.NM }}
-          BBG: ${{ inputs.BBG }}
         shell: bash
         run: |
           set -eo pipefail
@@ -775,7 +729,6 @@ jobs:
           KSU_SYMS=0
           SUSFS_SYMS=0
           NM_SYMS=0
-          BBG_SYMS=0
 
           if [ "$KSU" = "KSU" ]; then
             KSU_SYMS=$(grep -cE ' [TtDdBbRr] ksu_' "$SYMMAP" || true)
@@ -804,20 +757,10 @@ jobs:
             echo "[+] Verified NoMount in binary: $NM_SYMS symbols found"
           fi
 
-          if [ "$BBG" = "true" ]; then
-            BBG_SYMS=$(grep -cE 'baseband_guard|bbg_' "$SYMMAP" || true)
-            if [ "$BBG_SYMS" -eq 0 ]; then
-              echo "[-] Binary verification failed: No Baseband Guard symbols found in compiled kernel!"
-              exit 1
-            fi
-            echo "[+] Verified Baseband Guard in binary: $BBG_SYMS symbols found"
-          fi
-
           {
             echo "KSU_SYMS=$KSU_SYMS"
             echo "SUSFS_SYMS=$SUSFS_SYMS"
             echo "NM_SYMS=$NM_SYMS"
-            echo "BBG_SYMS=$BBG_SYMS"
           } >> "$GITHUB_ENV"
 
       - name: Package AnyKernel3 Zip
@@ -987,7 +930,6 @@ jobs:
           FINASU_BRANCH=${{ env.FINASU_BRANCH }}
           SUSFS_BRANCH=${{ env.SUSFS_BRANCH }}
           NOMOUNT_BRANCH=${{ env.NOMOUNT_BRANCH }}
-          BBG_BRANCH=${{ env.BBG_BRANCH }}
           BUILD_VARIANT=${{ matrix.name }}
           EOF
 
@@ -1005,7 +947,6 @@ jobs:
           KSU_HOOK: ${{ inputs.KSU_HOOK }}
           LTO: ${{ inputs.LTO }}
           NM: ${{ inputs.NM }}
-          BBG: ${{ inputs.BBG }}
         shell: bash
         run: |
           LTO_DISPLAY="${LTO:-full}"
@@ -1041,11 +982,6 @@ jobs:
               echo "| **NoMount** | ✅ Enabled | Branch: \`${NOMOUNT_BRANCH}\` | \`${NM_SYMS:-0}\` symbols |"
             else
               echo "| **NoMount** | ❌ Disabled | Not included | \`-\` |"
-            fi
-            if [ "$BBG" = "true" ]; then
-              echo "| **Baseband Guard** | ✅ Enabled | LSM (\`selinux,baseband_guard\`) | \`${BBG_SYMS:-0}\` symbols |"
-            else
-              echo "| **Baseband Guard** | ❌ Disabled | Not included | \`-\` |"
             fi
             echo ""
             echo "### 📦 Produced Artifacts & SHA256 Checksums"
@@ -1131,7 +1067,6 @@ jobs:
         shell: python3 {0}
         env:
           NM_INPUT: ${{ inputs.NM }}
-          BBG_INPUT: ${{ inputs.BBG }}
           LTO_INPUT: ${{ inputs.LTO }}
           KSU_HOOK_INPUT: ${{ inputs.KSU_HOOK }}
         run: |
@@ -1175,11 +1110,9 @@ jobs:
           ksrc_branch = rep.get("KERNEL_SOURCE_BRANCH", "lineage-24.0")
           finasu_branch = rep.get("FINASU_BRANCH", "dev")
           nomount_branch = rep.get("NOMOUNT_BRANCH", "dev")
-          bbg_branch = rep.get("BBG_BRANCH", "main")
 
           lto_mode = (os.environ.get("LTO_INPUT") or "full").capitalize()
           nm_enabled = "Enabled" if os.environ.get("NM_INPUT") == "true" else "Disabled"
-          bbg_enabled = "Enabled" if os.environ.get("BBG_INPUT") == "true" else "Disabled"
           ksu_hook = os.environ.get("KSU_HOOK_INPUT") or "susfs_inline"
 
           zips = sorted(os.path.basename(p) for p in glob.glob("release-artifacts/*.zip"))
@@ -1203,7 +1136,6 @@ jobs:
           - **FinaSU Hook:** `{ksu_hook}`
           - **SuSFS Version:** `{susfs_ver}`
           - **NoMount:** `{nm_enabled}`
-          - **Baseband Guard (BBG):** `{bbg_enabled}`
 
           ---
 
@@ -1234,9 +1166,6 @@ jobs:
 
           ### NoMount (`{nomount_branch}`)
           {read_file("release-artifacts/nomount_changelog.txt")}
-
-          ### Baseband Guard (`{bbg_branch}`)
-          {read_file("release-artifacts/bbg_changelog.txt")}
           """
 
           with open("release-body.md", "w", encoding="utf-8") as out:
