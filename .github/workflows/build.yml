@@ -604,8 +604,10 @@ jobs:
           fi
 
           LATEST_COMMIT_HASH=$(git rev-parse --short=12 HEAD)
+          KMI_GEN=$(grep -E '^KMI_GENERATION=' build.config.constants common/build.config.constants 2>/dev/null | head -n 1 | cut -d'=' -f2 | tr -d '[:space:]' || true)
+          KMI_GEN="${KMI_GEN:-8}"
           ./scripts/config --file "$OUTDIR/.config" \
-            --set-str CONFIG_LOCALVERSION "-android15-11-g${LATEST_COMMIT_HASH}" \
+            --set-str CONFIG_LOCALVERSION "-android${ANDROID_RELEASE:-15}-${KMI_GEN}-g${LATEST_COMMIT_HASH}" \
             -d CONFIG_LOCALVERSION_AUTO
 
           case "${LTO:-full}" in
@@ -725,6 +727,7 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
             HOSTCFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
             EXTRA_CFLAGS="-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers"
+            LOCALVERSION=""
             -j"$(nproc --all)"
             O="$OUTDIR"
           )
