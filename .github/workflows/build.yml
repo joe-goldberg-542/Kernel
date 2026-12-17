@@ -816,7 +816,7 @@ jobs:
           chmod +x "$PAHOLE_SHIM"
           MAKE_ARGS+=(PAHOLE="$PAHOLE_SHIM")
 
-          # Live background RAM/Swap/Disk telemetry watchdog (survives hard disconnects in GH logs)
+          # Live background RAM/Swap/Disk watchdog
           (
             while true; do
               MEM_INFO=$(free -m | awk '/Mem:/ {printf "RAM:%s/%sMB", $3, $2} /Swap:/ {printf " | Swap:%s/%sMB", $3, $2}')
@@ -1102,12 +1102,12 @@ jobs:
             echo "| Feature | Status | Details / Version | Verified Symbols in \`vmlinux\` |"
             echo "| :--- | :--- | :--- | :--- |"
             if [ "$KSU" = "KSU" ]; then
-              echo "| **FinaSU** | ✅ Enabled | \`${FINASU_VER:-HEAD}\` (\`${FINASU_BRANCH}\`, Hook: \`${KSU_HOOK}\`) | \`${KSU_SYMS:-0}\` symbols |"
+              echo "| **FinaSU** | ✅ Enabled | \`${FINASU_VER:-HEAD}\` (\`${FINASU_BRANCH}\`, Hook: \`${KSU_HOOK}\`) \vert{} \`${KSU_SYMS:-0}\` symbols |"
             else
               echo "| **FinaSU** | ❌ Disabled | Vanilla Build | \`-\` |"
             fi
             if [ "$KSU" = "KSU" ] && [ "$KSU_SUSFS" = "true" ]; then
-              echo "| **SuSFS** | ✅ Enabled | \`${SUSFS_VERSION:-unknown}\` (\`${SUSFS_BRANCH}\`) | \`${SUSFS_SYMS:-0}\` symbols |"
+              echo "| **SuSFS** | ✅ Enabled | \`${SUSFS_VERSION:-unknown}\` (\`${SUSFS_BRANCH}\`) \vert{} \`${SUSFS_SYMS:-0}\` symbols |"
             else
               echo "| **SuSFS** | ❌ Disabled | Not included | \`-\` |"
             fi
@@ -1129,8 +1129,9 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Extract Errors & Crash Forensics
+      - name: Extract Errors & Crash
         if: always()
+        continue-on-error: true
         shell: python3 {0}
         env:
           VARIANT: ${{ env.VARIANT }}
@@ -1148,19 +1149,19 @@ jobs:
           log_file = release_dir / "build.log"
 
           error_patterns = [
-              r"(?i)\berror:",
-              r"(?i)\bfatal error:",
-              r"(?i)\bld\.lld:\s*error",
-              r"(?i)undefined (reference|symbol)",
-              r"(?i)make(\[\d+\])?:\s*\*\*\*",
-              r"(?i)Hunk #\d+ FAILED",
-              r"(?i)No space left on device",
-              r"(?i)(killed|signal 9|out of memory|cannot allocate memory)",
-              r"(?i)(pahole:|BTF:.*failed|FAILED:\s*load BTF)",
+              r"\berror:",
+              r"\bfatal error:",
+              r"\bld\.lld:\s*error",
+              r"undefined (reference|symbol)",
+              r"make(\[\d+\])?:\s*\*\*\*",
+              r"Hunk #\d+ FAILED",
+              r"No space left on device",
+              r"(killed|signal 9|out of memory|cannot allocate memory)",
+              r"(pahole:|BTF:.*failed|FAILED:\s*load BTF)",
               r"^[-]\s+",
               r"^::error::",
           ]
-          combined_re = re.compile("|".join(error_patterns))
+          combined_re = re.compile("|".join(error_patterns), re.IGNORECASE)
 
           lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines() if log_file.exists() else []
           matched_blocks = []
@@ -1180,7 +1181,7 @@ jobs:
           try:
               dmesg = subprocess.run(["sudo", "dmesg", "-T"], capture_output=True, text=True, timeout=10)
               for l in dmesg.stdout.splitlines():
-                  if re.search(r"(?i)oom|killed process|out of memory|page allocation failure", l):
+                  if re.search(r"oom|killed process|out of memory|page allocation failure", l, re.IGNORECASE):
                       oom_lines.append(l)
           except Exception:
               pass
@@ -1196,7 +1197,7 @@ jobs:
           )
 
           report = [
-              f"# Bug & Error Forensics Report (`{tag}`)\n",
+              f"# Error & Crash Report (`{tag}`)\n",
               f"- **Matched Error Blocks:** {len(matched_blocks)}",
               f"- **Kernel OOM Events (`dmesg`):** {len(oom_lines)}",
               f"- **Rejected Patch Files (`*.rej`):** {len(rej_files)}\n",
@@ -1226,7 +1227,7 @@ jobs:
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path and (matched_blocks or oom_lines or rej_files):
               with open(summary_path, "a", encoding="utf-8") as s:
-                  s.write("\n---\n## 🩺 Auto-Extracted Errors & Diagnostics\n")
+                  s.write("\n---\n## 🩺 Auto-Extracted Errors & Crash Logs\n")
                   if oom_lines:
                       s.write("**⚠️ OOM Killer Detected:**\n```text\n" + "\n".join(oom_lines[-5:]) + "\n```\n")
                   if matched_blocks:
@@ -1265,8 +1266,9 @@ jobs:
           pattern: build-*
           merge-multiple: true
 
-      - name: Fallback Log & Crash Extractor (If Runner Died)
+      - name: Extract Errors & Crash (If Runner Died)
         if: needs.build.result != 'success'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
@@ -1294,16 +1296,17 @@ jobs:
           lines = raw_path.read_text(encoding="utf-8", errors="replace").splitlines()
 
           err_re = re.compile(
-              r"(?i)(\berror:|fatal error:|ld\.lld:\s*error|undefined (reference|symbol)|"
+              r"(\berror:|fatal error:|ld\.lld:\s*error|undefined (reference|symbol)|"
               r"make(\[\d+\])?:\s*\*\*\*|Hunk #\d+ FAILED|No space left|killed|"
-              r"out of memory|lost communication|pahole:|BTF:.*failed)"
+              r"out of memory|lost communication|pahole:|BTF:.*failed)",
+              re.IGNORECASE,
           )
           errors = [f"{i+1}: {l}" for i, l in enumerate(lines) if err_re.search(l) and "[TELEMETRY" not in l]
           telemetry = [l for l in lines if "[TELEMETRY" in l][-15:]
           tail = lines[-80:]
 
           md = [
-              f"# Runner Crash Fallback Report (`{raw_path.name}`)\n",
+              f"# Runner Crash Report (`{raw_path.name}`)\n",
               "Runner crashed or disconnected before uploading artifacts. Logs were recovered via GitHub Actions API.\n",
               f"- **Matched Error Lines:** {len(errors)}\n",
           ]
