@@ -677,6 +677,12 @@ jobs:
           set -eo pipefail
           exec > >(tee -a "$BUILD_LOGS") 2>&1
 
+          echo "[*] Disabling systemd-oomd & protecting GitHub Runner processes..."
+          sudo systemctl stop systemd-oomd 2>/dev/null || true
+          for pid in $(pgrep -f "Runner\.(Listener|Worker)" || true); do
+            echo -1000 | sudo tee "/proc/$pid/oom_score_adj" >/dev/null 2>&1 || true
+          done
+
           echo "[*] Freeing runner disk space..."
           sudo rm -rf \
             /usr/share/dotnet \
@@ -692,22 +698,36 @@ jobs:
             fi
           done
 
+          echo "[*] Setting up 8GB ZRAM (priority 100)..."
+          if sudo modprobe zram 2>/dev/null; then
+            sudo swapoff /dev/zram0 2>/dev/null || true
+            echo 1 | sudo tee /sys/block/zram0/reset >/dev/null 2>&1 || true
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm >/dev/null 2>&1 || true
+            echo 8G | sudo tee /sys/block/zram0/disksize >/dev/null
+            sudo mkswap /dev/zram0
+            sudo swapon -p 100 /dev/zram0
+          else
+            echo "[!] ZRAM module unavailable, falling back to disk swap only"
+          fi
+
           SWAP_PATH="/swapfile"
           if mountpoint -q /mnt; then
             MNT_FREE_GB=$(df -BG --output=avail /mnt | tail -n 1 | tr -dc '0-9')
-            if [ "${MNT_FREE_GB:-0}" -ge 12 ]; then
+            if [ "${MNT_FREE_GB:-0}" -ge 20 ]; then
               SWAP_PATH="/mnt/swapfile"
             fi
           fi
 
-          sudo fallocate -l 10G "$SWAP_PATH" || sudo dd if=/dev/zero of="$SWAP_PATH" bs=1M count=10240 status=none
+          echo "[*] Setting up 16GB fallback disk swap at $SWAP_PATH (priority 10)..."
+          sudo fallocate -l 16G "$SWAP_PATH" || sudo dd if=/dev/zero of="$SWAP_PATH" bs=1M count=16384 status=none
           sudo chmod 600 "$SWAP_PATH"
           sudo mkswap "$SWAP_PATH"
-          sudo swapon "$SWAP_PATH"
+          sudo swapon -p 10 "$SWAP_PATH"
 
-          sudo sysctl -w vm.swappiness=20
+          sudo sysctl -w vm.swappiness=60
 
-          echo "[+] 10GB Swap activated at $SWAP_PATH (swappiness=20)"
+          echo "[+] Swap & memory protection configured"
+          swapon --show
           df -h / /mnt 2>/dev/null || df -h /
           free -h
 
@@ -728,9 +748,13 @@ jobs:
             LTO="none"
           fi
 
+          # Keep compiler/linker temp files on SSD instead of ubuntu-26.04 RAM /tmp
+          mkdir -p "$WORKDIR/tmp"
+          export TMPDIR="$WORKDIR/tmp"
+
           CPU_CORES=$(nproc --all)
           JOBS=$(( CPU_CORES > 1 ? CPU_CORES - 1 : 1 ))
-          echo "[*] Compiling with -j${JOBS} (${CPU_CORES} cores detected, keeping 1 core free for runner)"
+          echo "[*] Compiling (${LTO} LTO) with -j${JOBS} (${CPU_CORES} cores detected, TMPDIR=$TMPDIR)"
 
           export CC="clang"
           export CXX="clang++"
@@ -760,19 +784,54 @@ jobs:
             )
           fi
 
+          # Cap ld.lld threads for both Full LTO and Thin LTO so runner stays responsive
+          LINKER_SHIM="$WORKDIR/clang-lto-linker"
           if [ "${LTO:-full}" = "thin" ]; then
-            LINKER_SHIM="$WORKDIR/clang-lto-linker"
             cat > "$LINKER_SHIM" << 'SHIM'
           #!/usr/bin/env bash
-          JOBCOUNT=$(( $(nproc --all) / 2 ))
-          exec ld.lld "$@" --thinlto-jobs=$JOBCOUNT
+          exec ld.lld "$@" --threads=2 --thinlto-jobs=2
           SHIM
-            chmod +x "$LINKER_SHIM"
-            MAKE_ARGS+=(LD="$LINKER_SHIM" HOSTLD="$LINKER_SHIM")
+          else
+            cat > "$LINKER_SHIM" << 'SHIM'
+          #!/usr/bin/env bash
+          exec ld.lld "$@" --threads=2
+          SHIM
           fi
+          chmod +x "$LINKER_SHIM"
+          MAKE_ARGS+=(LD="$LINKER_SHIM")
 
-          nice -n 5 make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}" CC="clang" CXX="clang++"
+          # Cap pahole BTF generation to single-threaded to avoid massive RAM spike
+          PAHOLE_SHIM="$WORKDIR/pahole-shim"
+          cat > "$PAHOLE_SHIM" << 'SHIM'
+          #!/usr/bin/env bash
+          ARGS=()
+          for a in "$@"; do
+            case "$a" in
+              -j|-j[0-9]*|--jobs|--jobs=*) continue ;;
+              *) ARGS+=("$a") ;;
+            esac
+          done
+          exec "$HOME/.local/bin/pahole" "${ARGS[@]}" -j1
+          SHIM
+          chmod +x "$PAHOLE_SHIM"
+          MAKE_ARGS+=(PAHOLE="$PAHOLE_SHIM")
 
+          # Live background RAM/Swap/Disk telemetry watchdog (survives hard disconnects in GH logs)
+          (
+            while true; do
+              MEM_INFO=$(free -m | awk '/Mem:/ {printf "RAM:%s/%sMB", $3, $2} /Swap:/ {printf " | Swap:%s/%sMB", $3, $2}')
+              DISK_INFO=$(df -h / | awk 'NR==2 {printf "DiskFree:%s", $4}')
+              TOP_PROC=$(ps -eo comm,rss --sort=-rss | awk 'NR==2 {printf "%s(%.0fMB)", $1, $2/1024}')
+              echo "[TELEMETRY $(date +%H:%M:%S)] $MEM_INFO | $DISK_INFO | Top:$TOP_PROC"
+              sleep 45
+            done
+          ) &
+          MON_PID=$!
+          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
+
+          ionice -c 3 nice -n 10 make "${MAKE_ARGS[@]}" "${KSU_MAKE_ARGS[@]}" CC="clang" CXX="clang++"
+
+          kill "$MON_PID" 2>/dev/null || true
           BUILD_END=$(date +%s)
           ELAPSED=$((BUILD_END - BUILD_START))
           COMPILE_TIME="$((ELAPSED / 60))m $((ELAPSED % 60))s"
@@ -1053,7 +1112,7 @@ jobs:
               echo "| **SuSFS** | ❌ Disabled | Not included | \`-\` |"
             fi
             if [ "$NM" = "true" ]; then
-              echo "| **NoMount** | ✅ Enabled | Branch: \`${NOMOUNT_BRANCH}\` | \`${NM_SYMS:-0}\` symbols |"
+              echo "| **NoMount** | ✅ Enabled | Branch: \`${NOMOUNT_BRANCH}\` \vert{} \`${NM_SYMS:-0}\` symbols |"
             else
               echo "| **NoMount** | ❌ Disabled | Not included | \`-\` |"
             fi
@@ -1066,9 +1125,113 @@ jobs:
               fname=$(basename "$f")
               fsize=$(du -h "$f" | awk '{print $1}')
               fsha=$(sha256sum "$f" | awk '{print $1}')
-              echo "| \`$fname\` | \`$fsize\` | \`$fsha\` |"
+              echo "| \`$fname\` | \`$fsize\` \vert{} \`$fsha\` |"
             done
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Extract Errors & Crash Forensics
+        if: always()
+        shell: python3 {0}
+        env:
+          VARIANT: ${{ env.VARIANT }}
+          MATRIX_NAME: ${{ matrix.name }}
+        run: |
+          import glob
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          release_dir = Path(os.environ.get("RELEASE_DIR", "artifacts"))
+          release_dir.mkdir(parents=True, exist_ok=True)
+          tag = (os.environ.get("VARIANT") or os.environ.get("MATRIX_NAME") or "build").replace("/", "_")
+          log_file = release_dir / "build.log"
+
+          error_patterns = [
+              r"(?i)\berror:",
+              r"(?i)\bfatal error:",
+              r"(?i)\bld\.lld:\s*error",
+              r"(?i)undefined (reference|symbol)",
+              r"(?i)make(\[\d+\])?:\s*\*\*\*",
+              r"(?i)Hunk #\d+ FAILED",
+              r"(?i)No space left on device",
+              r"(?i)(killed|signal 9|out of memory|cannot allocate memory)",
+              r"(?i)(pahole:|BTF:.*failed|FAILED:\s*load BTF)",
+              r"^[-]\s+",
+              r"^::error::",
+          ]
+          combined_re = re.compile("|".join(error_patterns))
+
+          lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines() if log_file.exists() else []
+          matched_blocks = []
+          seen = set()
+
+          for idx, line in enumerate(lines):
+              if combined_re.search(line) and not line.startswith("[TELEMETRY"):
+                  start = max(0, idx - 2)
+                  end = min(len(lines), idx + 4)
+                  block_key = (start, line.strip())
+                  if block_key not in seen:
+                      seen.add(block_key)
+                      snippet = "\n".join(f"{i+1}: {lines[i]}" for i in range(start, end))
+                      matched_blocks.append(snippet)
+
+          oom_lines = []
+          try:
+              dmesg = subprocess.run(["sudo", "dmesg", "-T"], capture_output=True, text=True, timeout=10)
+              for l in dmesg.stdout.splitlines():
+                  if re.search(r"(?i)oom|killed process|out of memory|page allocation failure", l):
+                      oom_lines.append(l)
+          except Exception:
+              pass
+
+          rej_files = sorted(glob.glob("**/*.rej", recursive=True))
+          telemetry = [l for l in lines if l.startswith("[TELEMETRY")][-15:]
+          tail_lines = lines[-60:]
+
+          errors_txt = release_dir / f"errors-only-{tag}.txt"
+          errors_txt.write_text(
+              "\n\n---\n\n".join(matched_blocks[:150]) or "No explicit error lines matched.",
+              encoding="utf-8",
+          )
+
+          report = [
+              f"# Bug & Error Forensics Report (`{tag}`)\n",
+              f"- **Matched Error Blocks:** {len(matched_blocks)}",
+              f"- **Kernel OOM Events (`dmesg`):** {len(oom_lines)}",
+              f"- **Rejected Patch Files (`*.rej`):** {len(rej_files)}\n",
+          ]
+
+          if oom_lines:
+              report.append("## Kernel OOM / Memory Kill Events\n```text\n" + "\n".join(oom_lines[-20:]) + "\n```\n")
+
+          if rej_files:
+              report.append("## Rejected Patch Hunks\n")
+              for rf in rej_files[:10]:
+                  content = Path(rf).read_text(encoding="utf-8", errors="replace")[:1500]
+                  report.append(f"### `{rf}`\n```diff\n{content}\n```\n")
+
+          if matched_blocks:
+              report.append("## Extracted Compiler / Build Errors (First 40)\n```text\n" + "\n\n---\n\n".join(matched_blocks[:40]) + "\n```\n")
+
+          if telemetry:
+              report.append("## Last 15 Resource Telemetry Readings\n```text\n" + "\n".join(telemetry) + "\n```\n")
+
+          if tail_lines:
+              report.append("## Last 60 Lines of `build.log`\n```text\n" + "\n".join(tail_lines) + "\n```\n")
+
+          report_md = release_dir / f"error-report-{tag}.md"
+          report_md.write_text("\n".join(report), encoding="utf-8")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path and (matched_blocks or oom_lines or rej_files):
+              with open(summary_path, "a", encoding="utf-8") as s:
+                  s.write("\n---\n## 🩺 Auto-Extracted Errors & Diagnostics\n")
+                  if oom_lines:
+                      s.write("**⚠️ OOM Killer Detected:**\n```text\n" + "\n".join(oom_lines[-5:]) + "\n```\n")
+                  if matched_blocks:
+                      s.write("**Top Matched Errors:**\n```text\n" + "\n\n".join(matched_blocks[:10]) + "\n```\n")
+                  s.write(f"\nFull report saved to artifacts: `error-report-{tag}.md` & `errors-only-{tag}.txt`\n")
 
       - name: Upload Environment File
         if: always()
@@ -1096,18 +1259,76 @@ jobs:
     steps:
       - name: Download Build Artifacts
         uses: actions/download-artifact@v8.0.2
+        continue-on-error: true
         with:
           path: downloaded-artifacts
           pattern: build-*
           merge-multiple: true
+
+      - name: Fallback Log & Crash Extractor (If Runner Died)
+        if: needs.build.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p downloaded-artifacts
+
+          if ! ls downloaded-artifacts/error-report-*.md >/dev/null 2>&1; then
+            echo "[!] Build error report missing (likely runner crash/OOM). Recovering raw job logs via GitHub API..."
+            FAILED_JOBS=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | select(.name != "Bundle Artifacts") | .id')
+
+            for jid in $FAILED_JOBS; do
+              raw_log="downloaded-artifacts/gh-raw-job-${jid}.log"
+              gh api "repos/${REPO}/actions/jobs/${jid}/logs" > "$raw_log" 2>/dev/null || continue
+
+              python3 - "$raw_log" "downloaded-artifacts/crash-report-job-${jid}.md" << 'PYEOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          raw_path, out_path = Path(sys.argv[1]), Path(sys.argv[2])
+          lines = raw_path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+          err_re = re.compile(
+              r"(?i)(\berror:|fatal error:|ld\.lld:\s*error|undefined (reference|symbol)|"
+              r"make(\[\d+\])?:\s*\*\*\*|Hunk #\d+ FAILED|No space left|killed|"
+              r"out of memory|lost communication|pahole:|BTF:.*failed)"
+          )
+          errors = [f"{i+1}: {l}" for i, l in enumerate(lines) if err_re.search(l) and "[TELEMETRY" not in l]
+          telemetry = [l for l in lines if "[TELEMETRY" in l][-15:]
+          tail = lines[-80:]
+
+          md = [
+              f"# Runner Crash Fallback Report (`{raw_path.name}`)\n",
+              "Runner crashed or disconnected before uploading artifacts. Logs were recovered via GitHub Actions API.\n",
+              f"- **Matched Error Lines:** {len(errors)}\n",
+          ]
+          if telemetry:
+              md.append("## Last Telemetry Before Crash\n```text\n" + "\n".join(telemetry) + "\n```\n")
+          if errors:
+              md.append("## Extracted Errors\n```text\n" + "\n".join(errors[:80]) + "\n```\n")
+          md.append("## Last 80 Lines Before Disconnect\n```text\n" + "\n".join(tail) + "\n```\n")
+
+          out_path.write_text("\n".join(md), encoding="utf-8")
+          PYEOF
+
+              cat "downloaded-artifacts/crash-report-job-${jid}.md" >> "$GITHUB_STEP_SUMMARY"
+            done
+          fi
 
       - name: Upload Combined Artifacts
         uses: actions/upload-artifact@v7.0.2
         with:
           name: all-builds-${{ github.run_number }}
           retention-days: 7
+          if-no-files-found: warn
           path: |
             downloaded-artifacts/*.txt
+            downloaded-artifacts/*.md
             downloaded-artifacts/*.zip
             downloaded-artifacts/*.img
             downloaded-artifacts/*.log
