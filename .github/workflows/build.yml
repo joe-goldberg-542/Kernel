@@ -149,8 +149,8 @@ jobs:
 
           KERNEL_NAME="sky"
           TIMEZONE="Asia/Kolkata"
-          KERNEL_REPO="https://github.com/suvojeet-sengupta/android_kernel_xiaomi_sm4450"
-          KERNEL_BRANCH="lineage-24.0"
+          KERNEL_REPO="https://github.com/TopexGuy/android_kernel_xiaomi_sm4450"
+          KERNEL_BRANCH="17"
           KERNEL_DEFCONFIG="gki_defconfig"
           KERNEL_VERSION="6.6"
           ANDROID_RELEASE="15"
@@ -413,59 +413,6 @@ jobs:
                 patch -p1 --forward --fuzz=3 < "$patch_name"
               )
               rm -f "$kroot/$patch_name"
-
-              python3 - "$kroot/scripts/kallsyms.c" << 'PYEOF'
-          import re
-          import sys
-          from pathlib import Path
-
-          kallsyms_path = Path(sys.argv[1])
-          if not kallsyms_path.exists():
-              sys.exit(0)
-
-          text = kallsyms_path.read_text(encoding="utf-8")
-          target = "for (p = ksu_susfs_prefixes;"
-          if target not in text:
-              sys.exit(0)
-
-          lines = text.splitlines(keepends=True)
-          changed = False
-
-          ptr_type = "const char * const *"
-          if re.search(r'\bchar\s*\*\s*(?:const\s+)?ksu_susfs_prefixes\b', text) and not re.search(r'\bconst\s+char\s*\*\s*(?:const\s+)?ksu_susfs_prefixes\b', text):
-              ptr_type = "char * const *"
-
-          for idx, line in enumerate(lines):
-              if target not in line:
-                  continue
-              depth = 0
-              min_depth = 0
-              declared = False
-              for j in range(idx - 1, -1, -1):
-                  prev = lines[j]
-                  stripped = prev.strip()
-                  if stripped.startswith("//") or (stripped.startswith("/*") and stripped.endswith("*/")):
-                      continue
-                  for ch in reversed(prev):
-                      if ch == "}":
-                          depth += 1
-                      elif ch == "{":
-                          depth -= 1
-                          if depth < min_depth:
-                              min_depth = depth
-                  if depth <= min_depth and re.search(r'(?:^|[;{\s])(?:const\s+|char\s+)[^;]*\*\s*p\b', prev):
-                      declared = True
-                      break
-                  if prev.startswith("{") or (depth < 0 and not prev[:1].isspace() and "(" in prev):
-                      break
-              if not declared:
-                  lines[idx] = line.replace(target, f"for ({ptr_type}p = ksu_susfs_prefixes;", 1)
-                  changed = True
-
-          if changed:
-              kallsyms_path.write_text("".join(lines), encoding="utf-8")
-              print("[*] Fixed missing 'p' declaration in scripts/kallsyms.c")
-          PYEOF
 
               if ! grep -q 'CFLAGS_susfs.o' "$kroot/fs/Makefile"; then
                 printf '\nCFLAGS_susfs.o += -Wno-unused-function\n' >> "$kroot/fs/Makefile"
@@ -1404,8 +1351,8 @@ jobs:
           android_rel = rep.get("ANDROID_RELEASE", "15")
           compiler = rep.get("COMPILER_STRING", "Clang")
           susfs_ver = rep.get("SUSFS_VERSION") or "Not included"
-          ksrc_repo = rep.get("KERNEL_SOURCE_REPO", "suvojeet-sengupta/android_kernel_xiaomi_sm4450")
-          ksrc_branch = rep.get("KERNEL_SOURCE_BRANCH", "lineage-24.0")
+          ksrc_repo = rep.get("KERNEL_SOURCE_REPO", "TopexGuy/android_kernel_xiaomi_sm4450")
+          ksrc_branch = rep.get("KERNEL_SOURCE_BRANCH", "17")
           finasu_branch = rep.get("FINASU_BRANCH", "dev")
           nomount_branch = rep.get("NOMOUNT_BRANCH", "dev")
 
